@@ -76,46 +76,62 @@ export default function ProfilePage() {
 
   useEffect(() => {
     (async () => {
-      const active = await hasActiveSession();
-      if (!active) {
-        router.push('/login/');
-        return;
-      }
-      const me = await getCurrentProfile(true);
-      if (!me) {
-        router.push('/complete-profile/');
-        return;
-      }
-      if (isBanned(me)) {
-        router.push('/banned/');
-        return;
-      }
-      hydratePremiumAndExtendedFromProfileRow(me);
-      setProfile(me);
-      setEmojiStatus(getUserEmojiStatus(me.id, me.username));
-      setIsPremium(getUserPremiumStatus(me.id, me.username).active);
-      setAvatarSeed(me.username || me.display_name || 'pixchats');
-
-      const localMeta = getUserExtendedProfileSync(me.id);
-      setExtMeta(localMeta);
-      setMusicTitle(localMeta.musicStatus?.title || '');
-      setMusicArtist(localMeta.musicStatus?.artist || '');
-      setMusicAudioUrl(localMeta.musicStatus?.audioUrl || '');
-      setMusicFileName(localMeta.musicStatus?.fileName || '');
-      setBirthDateDraft(localMeta.birthDate || '');
-
-      void syncPremiumManifestFromCloud(true).then(() => {
+      try {
+        const active = await hasActiveSession();
+        if (!active) {
+          router.push('/login/');
+          return;
+        }
+        const me = (await getCurrentProfile(true)) ?? getCachedCurrentProfile();
+        if (!me) {
+          router.push('/complete-profile/');
+          return;
+        }
+        if (isBanned(me)) {
+          router.push('/banned/');
+          return;
+        }
+        hydratePremiumAndExtendedFromProfileRow(me);
+        setProfile(me);
+        setEmojiStatus(getUserEmojiStatus(me.id, me.username));
         setIsPremium(getUserPremiumStatus(me.id, me.username).active);
-      });
-      void syncExtendedProfilesFromCloud(false).then((all) => {
-        const m = all[me.id] || getUserExtendedProfileSync(me.id);
-        setExtMeta(m);
-        setMusicTitle(m.musicStatus?.title || '');
-        setMusicArtist(m.musicStatus?.artist || '');
-        setMusicAudioUrl(m.musicStatus?.audioUrl || '');
-        setMusicFileName(m.musicStatus?.fileName || '');
-        setBirthDateDraft(m.birthDate || '');
-      });
+        setAvatarSeed(me.username || me.display_name || 'pixchats');
+
+        const localMeta = getUserExtendedProfileSync(me.id);
+        setExtMeta(localMeta);
+        setMusicTitle(localMeta.musicStatus?.title || '');
+        setMusicArtist(localMeta.musicStatus?.artist || '');
+        setMusicAudioUrl(localMeta.musicStatus?.audioUrl || '');
+        setMusicFileName(localMeta.musicStatus?.fileName || '');
+        setBirthDateDraft(localMeta.birthDate || '');
+
+        if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+          void syncPremiumManifestFromCloud(true)
+            .then(() => {
+              setIsPremium(getUserPremiumStatus(me.id, me.username).active);
+            })
+            .catch(() => {});
+          void syncExtendedProfilesFromCloud(false)
+            .then((all) => {
+              const m = all[me.id] || getUserExtendedProfileSync(me.id);
+              setExtMeta(m);
+              setMusicTitle(m.musicStatus?.title || '');
+              setMusicArtist(m.musicStatus?.artist || '');
+              setMusicAudioUrl(m.musicStatus?.audioUrl || '');
+              setMusicFileName(m.musicStatus?.fileName || '');
+              setBirthDateDraft(m.birthDate || '');
+            })
+            .catch(() => {});
+        }
+      } catch {
+        const fallback = getCachedCurrentProfile();
+        if (fallback) {
+          hydratePremiumAndExtendedFromProfileRow(fallback);
+          setProfile(fallback);
+          setEmojiStatus(getUserEmojiStatus(fallback.id, fallback.username));
+          setIsPremium(getUserPremiumStatus(fallback.id, fallback.username).active);
+        }
+      }
     })();
 
     const onAudioState = (e: Event) => {

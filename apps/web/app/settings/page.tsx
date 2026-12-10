@@ -505,20 +505,26 @@ export default function SettingsPage() {
       setMusicAudioUrlDraft(ext.musicStatus?.audioUrl || '');
       setMusicFileNameDraft(ext.musicStatus?.fileName || '');
 
-      void syncPremiumRegistryFromCloud(false).then(() => {
-        const p2 = getUserPremiumStatus(me.id, me.username);
-        setIsPremium(p2.active);
-        setPremiumExpiresAt(p2.expiresAt);
-      });
-      void syncExtendedProfilesFromCloud(false).then(() => {
-        const ext2 = getExtendedProfile(me.id, me.username);
-        setExtProfile(ext2);
-        setBirthDateDraft(ext2.birthDate || '');
-        setMusicTitleDraft(ext2.musicStatus?.title || '');
-        setMusicArtistDraft(ext2.musicStatus?.artist || '');
-        setMusicAudioUrlDraft(ext2.musicStatus?.audioUrl || '');
-        setMusicFileNameDraft(ext2.musicStatus?.fileName || '');
-      });
+      if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+        void syncPremiumRegistryFromCloud(false)
+          .then(() => {
+            const p2 = getUserPremiumStatus(me.id, me.username);
+            setIsPremium(p2.active);
+            setPremiumExpiresAt(p2.expiresAt);
+          })
+          .catch(() => {});
+        void syncExtendedProfilesFromCloud(false)
+          .then(() => {
+            const ext2 = getExtendedProfile(me.id, me.username);
+            setExtProfile(ext2);
+            setBirthDateDraft(ext2.birthDate || '');
+            setMusicTitleDraft(ext2.musicStatus?.title || '');
+            setMusicArtistDraft(ext2.musicStatus?.artist || '');
+            setMusicAudioUrlDraft(ext2.musicStatus?.audioUrl || '');
+            setMusicFileNameDraft(ext2.musicStatus?.fileName || '');
+          })
+          .catch(() => {});
+      }
 
       try {
         setLinkedProviders((await getLinkedIdentities()).map((i) => i.provider));

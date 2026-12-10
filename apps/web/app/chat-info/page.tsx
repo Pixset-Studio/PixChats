@@ -7,6 +7,7 @@ import {
   getSupabaseClient,
   getCurrentProfile,
   getChatMemberCount,
+  getChatMembers,
   getMyChatRole,
   updateChatInfo,
   getMuteStates,
@@ -24,6 +25,8 @@ import { BackIcon } from '../../components/Icons';
 import { DesktopShell } from '../../components/DesktopShell';
 import { fileToBase64Image } from '../../lib/imageUtils';
 import { SharedChatAttachments } from '../../components/SharedChatAttachments';
+import { getChatListCache } from '../../lib/chatListCache';
+import { getOfflineChatMeta } from '../../lib/offlineMessagesStore';
 import {
   isChatArchived,
   toggleArchiveChat,
@@ -168,42 +171,87 @@ function ChatInfoInner() {
       return;
     }
     (async () => {
-      const profile = await getCurrentProfile();
-      if (!profile) {
-        router.push('/login');
-        return;
-      }
-      if (isBanned(profile)) {
-        router.push('/banned');
-        return;
-      }
-      setMe(profile);
+      try {
+        const profile = await getCurrentProfile();
+        if (!profile) {
+          router.push('/login');
+          return;
+        }
+        if (isBanned(profile)) {
+          router.push('/banned');
+          return;
+        }
+        setMe(profile);
 
-      const supabase = getSupabaseClient();
-      const { data: chatRow } = await supabase.from('chats').select('*').eq('id', chatId).maybeSingle();
-      if (!chatRow) {
-        setChatNotFound(true);
-        return;
-      }
-      setChat(chatRow);
-      setTitle(chatRow?.title ?? '');
+        const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
+        const cachedMeta = getOfflineChatMeta(chatId);
+        const cachedFromList = getChatListCache()?.chats.find((c) => c.id === chatId) ?? null;
 
-      const parsedCfg = parseChatDescriptionAndConfig(chatRow?.description);
-      setDescription(parsedCfg.cleanDescription);
-      setCommentsEnabled(parsedCfg.config.commentsEnabled);
-      setRequireJoinApproval(parsedCfg.config.requireJoinApproval ?? false);
-      setStructureMode(parsedCfg.config.structureMode);
-      setTopics(parsedCfg.config.topics);
-      setUsername(chatRow?.username ?? '');
-      setJoinRequests(getJoinRequests(chatId));
+        let chatRow: Chat | null = null;
+        if (!offline) {
+          try {
+            const supabase = getSupabaseClient();
+            const { data } = await supabase
+              .from('chats')
+              .select('id, type, visibility, username, title, description, avatar_url, is_verified, created_by, created_at, pinned_message_id, direct_pair_key')
+              .eq('id', chatId)
+              .maybeSingle();
+            chatRow = (data as Chat | null) ?? null;
+          } catch {}
+        }
 
-      setMemberCount(await getChatMemberCount(chatId));
-      const role = await getMyChatRole(chatId, profile.id);
-      setMyRole(role);
-      setCanEdit(role === 'owner' || role === 'admin');
+        if (!chatRow) {
+          chatRow = cachedMeta?.chat ?? cachedFromList ?? null;
+        }
+        if (!chatRow) {
+          setChatNotFound(true);
+          return;
+        }
 
-      const mutes = await getMuteStates([chatId], profile.id);
-      setMuteState(mutes[chatId] ?? { muted: false, mutedForever: false, mutedUntil: null });
+        setChat(chatRow);
+        setTitle(chatRow?.title ?? '');
+
+        const parsedCfg = parseChatDescriptionAndConfig(chatRow?.description);
+        setDescription(parsedCfg.cleanDescription);
+        setCommentsEnabled(parsedCfg.config.commentsEnabled);
+        setRequireJoinApproval(parsedCfg.config.requireJoinApproval ?? false);
+        setStructureMode(parsedCfg.config.structureMode);
+        setTopics(parsedCfg.config.topics);
+        setUsername(chatRow?.username ?? '');
+        setJoinRequests(getJoinRequests(chatId));
+
+        if (cachedMeta?.memberCount) setMemberCount(cachedMeta.memberCount);
+        if (cachedMeta?.myRole) {
+          setMyRole(cachedMeta.myRole);
+          setCanEdit(cachedMeta.myRole === 'owner' || cachedMeta.myRole === 'admin');
+        }
+
+        if (offline) return;
+
+        try {
+          setMemberCount(await getChatMemberCount(chatId));
+          const role = await getMyChatRole(chatId, profile.id);
+          setMyRole(role);
+          setCanEdit(role === 'owner' || role === 'admin');
+
+          if (chatRow?.type === 'group') {
+            try {
+              const members = await getChatMembers(chatId);
+              setChatMembersList(
+                members.map((m) => ({
+                  id: m.id,
+                  name: m.display_name || `@${m.username}` || 'Участник',
+                }))
+              );
+            } catch {}
+          } else {
+            setChatMembersList([]);
+          }
+
+          const mutes = await getMuteStates([chatId], profile.id);
+          setMuteState(mutes[chatId] ?? { muted: false, mutedForever: false, mutedUntil: null });
+        } catch {}
+      } catch {}
     })();
   }, [chatId, router]);
 

@@ -170,60 +170,106 @@ function UserProfileInner() {
       return;
     }
     (async () => {
-      const profile = await getCurrentProfile();
-      if (!profile) {
-        router.push('/login');
-        return;
-      }
-      if (isBanned(profile)) {
-        router.push('/banned');
-        return;
-      }
-      setMe(profile);
+      try {
+        const profile = await getCurrentProfile();
+        if (!profile) {
+          router.push('/login');
+          return;
+        }
+        if (isBanned(profile)) {
+          router.push('/banned');
+          return;
+        }
+        setMe(profile);
 
-      const supabase = getSupabaseClient();
-      const { data: rawUserRow } = await supabase
-        .from('profiles')
-        .select(PROFILE_SELECT_WITHOUT_OTK)
-        .eq('id', userId)
-        .maybeSingle();
-      if (!rawUserRow) {
-        setUserNotFound(true);
-        return;
-      }
-      const userRow = hydrateProfileRowEnvelopes(rawUserRow);
-      hydratePremiumAndExtendedFromProfileRow(userRow);
-      hydrateEmojiStatusFromProfileRow(userRow);
-      setUser(userRow);
+        let userRow: Profile | null = null;
+        const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
 
-      if (userRow) {
-        setIsFriend(await areFriends(profile.id, userRow.id));
-        setLastSeenLabel(await resolveLastSeenLabel(userRow, profile.id));
-        setIsBlocked(await isUserBlockedByMe(profile.id, userRow.id));
-
-        const stories = await loadActiveStories();
-        const userActive = stories.filter((s) => s.userId === userRow.id || s.authorUserId === userRow.id);
-        setUserStories(userActive);
-
-        const chatId = await getExistingDirectChatId(profile.id, userRow.id);
-        setExistingChatId(chatId);
-        if (chatId) {
-          const mutes = await getMuteStates([chatId], profile.id);
-          setMuteState(mutes[chatId] ?? { muted: false, mutedForever: false, mutedUntil: null });
+        if (!offline) {
+          try {
+            const supabase = getSupabaseClient();
+            const { data: rawUserRow } = await supabase
+              .from('profiles')
+              .select(PROFILE_SELECT_WITHOUT_OTK)
+              .eq('id', userId)
+              .maybeSingle();
+            if (rawUserRow) {
+              userRow = hydrateProfileRowEnvelopes(rawUserRow);
+            }
+          } catch {}
         }
 
+        if (!userRow && typeof window !== 'undefined') {
+          try {
+            const rawChatCache = localStorage.getItem('pixchats:chat_list_cache_v1');
+            if (rawChatCache) {
+              const parsed = JSON.parse(rawChatCache);
+              const partners = Object.values(parsed?.partners || {}) as Profile[];
+              userRow = partners.find((p) => p?.id === userId) ?? null;
+            }
+          } catch {}
+          if (!userRow) {
+            try {
+              const rawFriends = localStorage.getItem(`pixchats:offline_friends_v1:${profile.id}`);
+              if (rawFriends) {
+                const parsed = JSON.parse(rawFriends);
+                const pool = [
+                  ...(parsed?.friends || []),
+                  ...(parsed?.incoming || []),
+                  ...(parsed?.outgoing || []),
+                ];
+                userRow = pool.find((x: any) => x?.friend_profile?.id === userId)?.friend_profile ?? null;
+              }
+            } catch {}
+          }
+        }
+
+        if (!userRow) {
+          setUserNotFound(true);
+          return;
+        }
+
+        hydratePremiumAndExtendedFromProfileRow(userRow);
+        hydrateEmojiStatusFromProfileRow(userRow);
+        setUser(userRow);
         setUserExtMeta(getUserExtendedProfileSync(userRow.id));
         setIsCloseFriend(isUserInCloseFriends(profile.id, userRow.id));
         setUserIsPremium(getUserPremiumStatus(userRow.id, userRow.username).active);
 
-        void syncExtendedProfilesFromCloud(false).then((all) => {
-          setUserExtMeta(all[userRow.id] || getUserExtendedProfileSync(userRow.id));
-          setIsCloseFriend(isUserInCloseFriends(profile.id, userRow.id));
-        });
-        void syncPremiumManifestFromCloud(false).then(() => {
-          setUserIsPremium(getUserPremiumStatus(userRow.id, userRow.username).active);
-        });
-      }
+        if (offline) {
+          setLastSeenLabel('не в сети');
+          return;
+        }
+
+        try {
+          setIsFriend(await areFriends(profile.id, userRow.id));
+          setLastSeenLabel(await resolveLastSeenLabel(userRow, profile.id));
+          setIsBlocked(await isUserBlockedByMe(profile.id, userRow.id));
+
+          const stories = await loadActiveStories();
+          const userActive = stories.filter((s) => s.userId === userRow!.id || s.authorUserId === userRow!.id);
+          setUserStories(userActive);
+
+          const chatId = await getExistingDirectChatId(profile.id, userRow.id);
+          setExistingChatId(chatId);
+          if (chatId) {
+            const mutes = await getMuteStates([chatId], profile.id);
+            setMuteState(mutes[chatId] ?? { muted: false, mutedForever: false, mutedUntil: null });
+          }
+
+          void syncExtendedProfilesFromCloud(false)
+            .then((all) => {
+              setUserExtMeta(all[userRow!.id] || getUserExtendedProfileSync(userRow!.id));
+              setIsCloseFriend(isUserInCloseFriends(profile.id, userRow!.id));
+            })
+            .catch(() => {});
+          void syncPremiumManifestFromCloud(false)
+            .then(() => {
+              setUserIsPremium(getUserPremiumStatus(userRow!.id, userRow!.username).active);
+            })
+            .catch(() => {});
+        } catch {}
+      } catch {}
     })();
   }, [userId, router]);
 

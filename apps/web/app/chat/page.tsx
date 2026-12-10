@@ -42,9 +42,13 @@ import {
   isSavedMessagesChat,
   updateChatInfo,
   getUserChatMute,
+  PROFILE_SELECT_WITHOUT_OTK,
+  hydrateProfileRowEnvelopes,
+  extractReadWatermarks,
+  isNetworkOrOfflineError,
 } from '@pixchats/core';
 import type { Message, Chat, Profile, ChatSafetyFingerprint, ChatMute } from '@pixchats/core';
-import { clearUnreadInChatListCache } from '../../lib/chatListCache';
+import { getChatListCache, clearUnreadInChatListCache } from '../../lib/chatListCache';
 import { Loading } from '../../components/Loading';
 import { EmojiPicker } from '../../components/EmojiPicker';
 import { playGlobalAudioTrack } from '../../lib/audioPlayerStore';
@@ -93,7 +97,14 @@ import { ReactionParticles } from '../../components/ReactionParticles';
 import { translateText, detectLanguage, getAutoTranslatePref } from '../../lib/translator';
 import { AvatarWithStatus } from '../../components/AvatarWithStatus';
 import { ReadStatusTicks } from '../../components/ReadStatusTicks';
-import { saveOfflineMessages, getOfflineMessages } from '../../lib/offlineMessagesStore';
+import {
+  saveOfflineMessages,
+  getOfflineMessages,
+  saveOfflineChatMeta,
+  getOfflineChatMeta,
+  queueOfflineMessage,
+  getOfflineQueue,
+} from '../../lib/offlineMessagesStore';
 import {
   parseSecretMediaCaption,
   encodeSecretMediaCaption,
@@ -1167,231 +1178,426 @@ function ChatWindowInner() {
     let unsubscribe: (() => void) | undefined;
 
     clearUnreadInChatListCache(chatId);
-    const cachedMe = getCachedCurrentProfile();
-    if (cachedMe) {
+    const listCache = getChatListCache();
+    const cachedMe = getCachedCurrentProfile() ?? listCache?.profile ?? null;
+    if (cachedMe && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
       void markChatAsRead(cachedMe.id, chatId).catch(() => {});
     }
 
     setPinnedMessage(null);
-    setOtherProfile(null);
-    setOtherLastSeen('');
+    const cachedMeta = getOfflineChatMeta(chatId);
+    const cachedChatFromList = listCache?.chats.find((c) => c.id === chatId) ?? null;
+    const cachedPartnerFromList = listCache?.partners?.[chatId] ?? null;
+    const cachedChatInitial = cachedMeta?.chat ?? cachedChatFromList ?? null;
+    const cachedOtherInitial = cachedMeta?.otherProfile ?? cachedPartnerFromList ?? null;
+
+    setOtherLastSeen(cachedOtherInitial ? 'не в сети' : '');
     setBlockedEitherWay(false);
-    setMemberCount(0);
-    setMyRole(null);
-    setCanWrite(true);
-    setCanModerate(false);
+    setMemberCount(cachedMeta?.memberCount ?? 0);
+    setMyRole(cachedMeta?.myRole ?? (cachedChatInitial ? 'member' : null));
+    setCanWrite(cachedMeta?.myRole ? cachedMeta.myRole !== 'subscriber' : Boolean(cachedChatInitial));
+    setCanModerate(cachedMeta?.myRole === 'owner' || cachedMeta?.myRole === 'admin');
     initialScrolledChatIdRef.current = null;
     setIsChatReady(false);
-    const cachedOffline = getOfflineMessages(chatId);
-    initialIdsRef.current = new Set(cachedOffline.map((m) => m.id));
-    setMessages(cachedOffline);
+    setChat(cachedChatInitial);
+    setOtherProfile(cachedOtherInitial);
+    if (cachedChatInitial) {
+      const parsedCfg = parseChatDescriptionAndConfig(cachedChatInitial.description);
+      setChannelGroupCfg(parsedCfg.config);
+    }
+    if (cachedMeta?.senderProfiles) {
+      setSenderProfiles(cachedMeta.senderProfiles);
+    }
+
+    const cachedOfflineBase = getOfflineMessages(chatId);
+    const queuedForChat = getOfflineQueue().filter((q) => q.chatId === chatId);
+    const combinedInitial = [...cachedOfflineBase];
+    for (const q of queuedForChat) {
+      if (!combinedInitial.some((m) => m.id === q.id)) {
+        combinedInitial.push({
+          id: q.id,
+          chat_id: chatId,
+          sender_id: cachedMe?.id || '',
+          text: q.text,
+          message_type: q.messageType || 'text',
+          media_path: q.mediaPath ?? null,
+          caption: q.caption ?? null,
+          caption_position: 'below',
+          sent_at: new Date(q.createdAt).toISOString(),
+          reply_to_id: q.replyToId ?? null,
+          edited_at: null,
+          is_deleted: false,
+          forwarded_from_chat_id: null,
+        });
+      }
+    }
+    initialIdsRef.current = new Set(combinedInitial.map((m) => m.id));
+    setMessages(combinedInitial);
     setChatNotFound(false);
-    setPartnerLastReadAt(null);
+    setPartnerLastReadAt(
+      cachedMeta?.partnerLastReadAt ?? listCache?.partnerLastRead?.[chatId] ?? null
+    );
     setActiveTopicId('all');
 
-    (async () => {
-      const profile = await getCurrentProfile();
-      if (!profile) {
-        router.push('/login/');
-        return;
-      }
-      if (isBanned(profile)) {
-        router.push('/banned/');
-        return;
-      }
-      setMe(profile);
+    let cancelled = false;
 
-      const supabase = getSupabaseClient();
-      const { data: chatRow } = await supabase.from('chats').select('*').eq('id', chatId).maybeSingle();
-      if (!chatRow) {
-        setChatNotFound(true);
-        return;
-      }
-      setChat(chatRow);
-      const parsedCfg = parseChatDescriptionAndConfig(chatRow.description);
-      setChannelGroupCfg(parsedCfg.config);
-
-      if (chatRow?.pinned_message_id) {
-        setPinnedMessage(await getMessageById(chatRow.pinned_message_id));
-      }
-
-      if (chatRow?.type === 'direct' && !isSavedMessagesChat(chatRow, profile.id)) {
-        const { data: memberRows } = await supabase.from('chat_members').select('user_id').eq('chat_id', chatId);
-        const otherId = (memberRows ?? []).map((r) => r.user_id).find((id) => id !== profile.id);
-        if (otherId) {
-          const { data: otherRow } = await supabase.from('profiles').select('*').eq('id', otherId).single();
-          setOtherProfile(otherRow);
-          if (otherRow) {
-            const iBlockedThem = await isUserBlockedByMe(profile.id, otherId);
-            const theyBlockedMe = await isUserBlockedByMe(otherId, profile.id);
-            const blocked = iBlockedThem || theyBlockedMe;
-            setBlockedEitherWay(blocked);
-            setOtherLastSeen(blocked ? 'был(а) давно' : await resolveLastSeenLabel(otherRow, profile.id));
-          }
-        }
-      } else if (chatRow?.type !== 'direct') {
-        setMemberCount(await getChatMemberCount(chatId));
-      }
-
-      // Пункт 3: Загружаем время последнего прочтения собеседником/участниками из chat_read_state
+    const loadChatOnline = async () => {
       try {
-        const { data: readRows } = await supabase
-          .from('chat_read_state')
-          .select('user_id, last_read_at')
-          .eq('chat_id', chatId)
-          .neq('user_id', profile.id);
-        if (readRows && readRows.length > 0) {
-          const latest = readRows
-            .map((r: any) => r.last_read_at)
-            .filter(Boolean)
-            .sort()
-            .pop();
-          if (latest) setPartnerLastReadAt(latest);
+        const profile = (await getCurrentProfile()) ?? getCachedCurrentProfile() ?? listCache?.profile ?? null;
+        if (cancelled) return;
+        if (!profile) {
+          router.push('/login/');
+          return;
         }
-      } catch {}
+        if (isBanned(profile)) {
+          router.push('/banned/');
+          return;
+        }
+        setMe(profile);
 
-      const { data: memberRow } = await supabase
-        .from('chat_members')
-        .select('member_role')
-        .eq('chat_id', chatId)
-        .eq('user_id', profile.id)
-        .maybeSingle();
-      setMyRole(memberRow?.member_role ?? null);
-      setCanWrite(memberRow?.member_role ? memberRow.member_role !== 'subscriber' : false);
-      setCanModerate(memberRow?.member_role === 'owner' || memberRow?.member_role === 'admin');
-
-      if (!memberRow?.member_role) {
-        setJoinRequestSubmitted(getJoinRequests(chatId).some((r) => r.userId === profile.id));
-      }
-
-      let loadedMessages: Message[] = [];
-      try {
-        const fetched = await getMessages(chatId);
-        const offline = getOfflineMessages(chatId);
-        if (fetched.length > 0 || offline.length > 0) {
-          const byId = new Map<string, Message>();
-          for (const m of offline) {
-            if (!m.is_deleted) byId.set(m.id, m);
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          if (cachedChatInitial || combinedInitial.length > 0) {
+            const fallbackChat: Chat =
+              cachedChatInitial ?? {
+                id: chatId,
+                type: 'direct',
+                title: cachedOtherInitial?.display_name ?? 'Чат',
+                description: null,
+                username: null,
+                avatar_url: cachedOtherInitial?.avatar_url ?? null,
+                visibility: 'private',
+                created_by: profile.id,
+                created_at: new Date().toISOString(),
+                is_verified: false,
+                pinned_message_id: null,
+                direct_pair_key: null,
+              };
+            setChat(fallbackChat);
+            setCanWrite(cachedMeta?.myRole ? cachedMeta.myRole !== 'subscriber' : true);
+            setIsChatReady(true);
+            return;
           }
-          for (const m of fetched) {
-            if (m.is_deleted) {
-              byId.delete(m.id);
-            } else {
-              byId.set(m.id, m);
+          setChatNotFound(true);
+          return;
+        }
+
+        const supabase = getSupabaseClient();
+        const { data: chatRow, error: chatErr } = await supabase
+          .from('chats')
+          .select('id, type, visibility, username, title, description, avatar_url, is_verified, created_by, created_at, pinned_message_id, direct_pair_key')
+          .eq('id', chatId)
+          .maybeSingle();
+        if (cancelled) return;
+
+        if (!chatRow) {
+          if (chatErr || isNetworkOrOfflineError(chatErr) || cachedChatInitial || combinedInitial.length > 0) {
+            const fallbackChat: Chat | null =
+              cachedChatInitial ??
+              (combinedInitial.length > 0
+                ? {
+                    id: chatId,
+                    type: 'direct',
+                    title: cachedOtherInitial?.display_name ?? 'Чат',
+                    description: null,
+                    username: null,
+                    avatar_url: cachedOtherInitial?.avatar_url ?? null,
+                    visibility: 'private',
+                    created_by: profile.id,
+                    created_at: new Date().toISOString(),
+                    is_verified: false,
+                    pinned_message_id: null,
+                    direct_pair_key: null,
+                  }
+                : null);
+            if (fallbackChat) {
+              setChat(fallbackChat);
+              setCanWrite(cachedMeta?.myRole ? cachedMeta.myRole !== 'subscriber' : true);
+              setIsChatReady(true);
+              return;
             }
           }
-          loadedMessages = Array.from(byId.values()).sort(
-            (a, b) => new Date(a.sent_at).getTime() - new Date(b.sent_at).getTime()
-          );
-          saveOfflineMessages(chatId, loadedMessages);
+          setChatNotFound(true);
+          return;
         }
-      } catch {
-        loadedMessages = getOfflineMessages(chatId);
-      }
 
-      initialIdsRef.current = new Set(loadedMessages.map((m) => m.id));
-      setMessages(loadedMessages);
-      const latestLoadedSentAt =
-        loadedMessages.length > 0 ? loadedMessages[loadedMessages.length - 1]?.sent_at : undefined;
-      clearUnreadInChatListCache(chatId);
-      await markChatAsRead(profile.id, chatId, latestLoadedSentAt).catch(() => {});
+        setChat(chatRow);
+        const parsedCfg = parseChatDescriptionAndConfig(chatRow.description);
+        setChannelGroupCfg(parsedCfg.config);
 
-      try {
-        setCustomPassInput(getChatCustomPassphrase(chatId));
-        const fp = await getChatSafetyFingerprint(chatId, profile.id);
-        setE2eeFingerprint(fp);
-      } catch {}
+        if (chatRow?.pinned_message_id) {
+          try {
+            setPinnedMessage(await getMessageById(chatRow.pinned_message_id));
+          } catch {}
+        }
 
-      if (loadedMessages.length > 0) {
+        let bestReadAtMs = 0;
+        let bestReadAtIso: string | null = null;
+        const considerReadAt = (iso?: string | null) => {
+          if (!iso) return;
+          const ms = new Date(iso).getTime();
+          if (Number.isFinite(ms) && ms > bestReadAtMs) {
+            bestReadAtMs = ms;
+            bestReadAtIso = iso;
+          }
+        };
+
+        let resolvedOtherProfile: Profile | null = cachedOtherInitial;
+        let resolvedMemberCount = cachedMeta?.memberCount ?? 0;
+
+        if (chatRow?.type === 'direct' && !isSavedMessagesChat(chatRow, profile.id)) {
+          try {
+            const { data: memberRows } = await supabase.from('chat_members').select('user_id').eq('chat_id', chatId);
+            const otherId = (memberRows ?? []).map((r) => r.user_id).find((id) => id !== profile.id);
+            if (otherId) {
+              const { data: rawOtherRow } = await supabase
+                .from('profiles')
+                .select(PROFILE_SELECT_WITHOUT_OTK)
+                .eq('id', otherId)
+                .maybeSingle();
+              const otherRow = rawOtherRow ? hydrateProfileRowEnvelopes(rawOtherRow) : null;
+              if (otherRow) {
+                resolvedOtherProfile = otherRow;
+                setOtherProfile(otherRow);
+                considerReadAt(extractReadWatermarks(otherRow)[chatId]);
+                const iBlockedThem = await isUserBlockedByMe(profile.id, otherId);
+                const theyBlockedMe = await isUserBlockedByMe(otherId, profile.id);
+                const blocked = iBlockedThem || theyBlockedMe;
+                setBlockedEitherWay(blocked);
+                setOtherLastSeen(blocked ? 'был(а) давно' : await resolveLastSeenLabel(otherRow, profile.id));
+              }
+            }
+          } catch {}
+        } else if (chatRow?.type !== 'direct') {
+          try {
+            resolvedMemberCount = await getChatMemberCount(chatId);
+            setMemberCount(resolvedMemberCount);
+          } catch {}
+        }
+
+        // Пункт 3: Загружаем время последнего прочтения собеседником/участниками из chat_read_state + облачных водяных знаков
         try {
-          const initialReactions = await getChatReactions(chatId, loadedMessages.map((m) => m.id));
-          setReactions(initialReactions);
+          const { data: readRows } = await supabase
+            .from('chat_read_state')
+            .select('user_id, last_read_at')
+            .eq('chat_id', chatId)
+            .neq('user_id', profile.id);
+          for (const r of readRows ?? []) {
+            considerReadAt((r as any).last_read_at);
+          }
         } catch {}
-      }
-
-      if (chatRow.type !== 'direct') {
-        const uniqueSenderIds = Array.from(new Set(loadedMessages.map((m) => m.sender_id))).filter((id) => id !== profile.id);
-        if (uniqueSenderIds.length > 0) {
-          const { data: senders } = await supabase.from('profiles').select('*').in('id', uniqueSenderIds);
-          const map: Record<string, Profile> = {};
-          for (const s of senders ?? []) map[s.id] = s as Profile;
-          setSenderProfiles(map);
+        if (bestReadAtIso) {
+          setPartnerLastReadAt(bestReadAtIso);
         }
-      }
 
-      if (!profile.frozen) {
-        unsubscribe = subscribeToMessages(
-          chatId,
-          async (msg) => {
-            setMessages((prev) => {
-              const next = prev.some((m) => m.id === msg.id) ? prev : [...prev, msg];
-              saveOfflineMessages(chatId, next);
-              return next;
-            });
-            clearUnreadInChatListCache(chatId);
-            await markChatAsRead(profile.id, chatId, msg.sent_at);
-            // Мгновенно оповещаем собеседника о прочтении (✓✓)
-            try {
-              typingChannelRef.current?.send({
-                type: 'broadcast',
-                event: 'read-receipt',
-                payload: { userId: profile.id, readAt: new Date().toISOString() },
-              });
-            } catch {}
+        let resolvedMyRole = cachedMeta?.myRole ?? 'member';
+        try {
+          const { data: memberRow, error: memberRowErr } = await supabase
+            .from('chat_members')
+            .select('member_role')
+            .eq('chat_id', chatId)
+            .eq('user_id', profile.id)
+            .maybeSingle();
+          if (!memberRowErr) {
+            resolvedMyRole = memberRow?.member_role ?? null;
+            setMyRole(resolvedMyRole);
+            setCanWrite(memberRow?.member_role ? memberRow.member_role !== 'subscriber' : false);
+            setCanModerate(memberRow?.member_role === 'owner' || memberRow?.member_role === 'admin');
 
-            if (chatRow.type !== 'direct' && msg.sender_id !== profile.id) {
-              setSenderProfiles((prev) => {
-                if (prev[msg.sender_id]) return prev;
-                supabase
-                  .from('profiles')
-                  .select('*')
-                  .eq('id', msg.sender_id)
-                  .maybeSingle()
-                  .then(({ data }) => {
-                    if (data) setSenderProfiles((p) => ({ ...p, [msg.sender_id]: data as Profile }));
-                  });
-                return prev;
-              });
+            if (!memberRow?.member_role) {
+              setJoinRequestSubmitted(getJoinRequests(chatId).some((r) => r.userId === profile.id));
             }
-          },
-          (msg) => {
-            if (msg.is_deleted || msg.text === 'Сообщение удалено') {
+          }
+        } catch {}
+
+        let loadedMessages: Message[] = [];
+        try {
+          const fetched = await getMessages(chatId);
+          const offline = getOfflineMessages(chatId);
+          if (fetched.length > 0 || offline.length > 0) {
+            const byId = new Map<string, Message>();
+            for (const m of offline) {
+              if (!m.is_deleted) byId.set(m.id, m);
+            }
+            for (const m of fetched) {
+              if (m.is_deleted) {
+                byId.delete(m.id);
+              } else {
+                byId.set(m.id, m);
+              }
+            }
+            loadedMessages = Array.from(byId.values()).sort(
+              (a, b) => new Date(a.sent_at).getTime() - new Date(b.sent_at).getTime()
+            );
+            saveOfflineMessages(chatId, loadedMessages);
+          }
+        } catch {
+          loadedMessages = getOfflineMessages(chatId);
+        }
+
+        if (cancelled) return;
+        initialIdsRef.current = new Set(loadedMessages.map((m) => m.id));
+        setMessages(loadedMessages);
+        const latestLoadedSentAt =
+          loadedMessages.length > 0 ? loadedMessages[loadedMessages.length - 1]?.sent_at : undefined;
+        clearUnreadInChatListCache(chatId);
+        await markChatAsRead(profile.id, chatId, latestLoadedSentAt).catch(() => {});
+
+        try {
+          setCustomPassInput(getChatCustomPassphrase(chatId));
+          const fp = await getChatSafetyFingerprint(chatId, profile.id);
+          setE2eeFingerprint(fp);
+        } catch {}
+
+        if (loadedMessages.length > 0) {
+          try {
+            const initialReactions = await getChatReactions(chatId, loadedMessages.map((m) => m.id));
+            setReactions(initialReactions);
+          } catch {}
+        }
+
+        let resolvedSenderProfiles: Record<string, Profile> = cachedMeta?.senderProfiles ?? {};
+        if (chatRow.type !== 'direct') {
+          try {
+            const uniqueSenderIds = Array.from(new Set(loadedMessages.map((m) => m.sender_id))).filter((id) => id !== profile.id);
+            if (uniqueSenderIds.length > 0) {
+              const { data: senders } = await supabase
+                .from('profiles')
+                .select(PROFILE_SELECT_WITHOUT_OTK)
+                .in('id', uniqueSenderIds);
+              const map: Record<string, Profile> = {};
+              for (const rawS of senders ?? []) {
+                const s = hydrateProfileRowEnvelopes(rawS);
+                map[s.id] = s;
+                const wmIso = extractReadWatermarks(s)[chatId];
+                if (wmIso) {
+                  setPartnerLastReadAt((prev) =>
+                    !prev || new Date(wmIso).getTime() > new Date(prev).getTime() ? wmIso : prev
+                  );
+                }
+              }
+              if (Object.keys(map).length > 0) {
+                resolvedSenderProfiles = map;
+                setSenderProfiles(map);
+              }
+            }
+          } catch {}
+        }
+
+        saveOfflineChatMeta(chatId, {
+          chat: chatRow,
+          otherProfile: resolvedOtherProfile,
+          memberCount: resolvedMemberCount,
+          myRole: resolvedMyRole,
+          partnerLastReadAt: bestReadAtIso,
+          senderProfiles: resolvedSenderProfiles,
+          updatedAt: Date.now(),
+        });
+
+        if (!profile.frozen && !unsubscribe) {
+          unsubscribe = subscribeToMessages(
+            chatId,
+            async (msg) => {
               setMessages((prev) => {
-                const next = prev.filter((m) => m.id !== msg.id);
+                const next = prev.some((m) => m.id === msg.id) ? prev : [...prev, msg];
                 saveOfflineMessages(chatId, next);
                 return next;
               });
-              setPinnedMessage((prev) => (prev?.id === msg.id ? null : prev));
-              return;
-            }
-            setMessages((prev) => {
-              const next = prev.map((m) => (m.id === msg.id ? msg : m));
-              saveOfflineMessages(chatId, next);
-              return next;
-            });
-          },
-          (reactionPayload) => {
-            setReactions((prev) => {
-              const msgReactions = { ...(prev[reactionPayload.messageId] ?? {}) };
-              const currentUsers = msgReactions[reactionPayload.emoji] ?? [];
-              if (reactionPayload.action === 'add') {
-                if (!currentUsers.includes(reactionPayload.userId)) {
-                  msgReactions[reactionPayload.emoji] = [...currentUsers, reactionPayload.userId];
-                }
-              } else {
-                msgReactions[reactionPayload.emoji] = currentUsers.filter((id) => id !== reactionPayload.userId);
-                if (msgReactions[reactionPayload.emoji].length === 0) {
-                  delete msgReactions[reactionPayload.emoji];
-                }
+              const isTabVisible = typeof document === 'undefined' || document.visibilityState === 'visible';
+              if (isTabVisible) {
+                clearUnreadInChatListCache(chatId);
+                await markChatAsRead(profile.id, chatId, msg.sent_at);
               }
-              return { ...prev, [reactionPayload.messageId]: msgReactions };
-            });
-          }
-        );
-      }
-    })();
 
-    return () => unsubscribe?.();
+              if (chatRow.type !== 'direct' && msg.sender_id !== profile.id) {
+                setSenderProfiles((prev) => {
+                  if (prev[msg.sender_id]) return prev;
+                  supabase
+                    .from('profiles')
+                    .select(PROFILE_SELECT_WITHOUT_OTK)
+                    .eq('id', msg.sender_id)
+                    .maybeSingle()
+                    .then(({ data }) => {
+                      if (data) {
+                        const hydrated = hydrateProfileRowEnvelopes(data);
+                        setSenderProfiles((p) => ({ ...p, [msg.sender_id]: hydrated }));
+                      }
+                    });
+                  return prev;
+                });
+              }
+            },
+            (msg) => {
+              if (msg.is_deleted || msg.text === 'Сообщение удалено') {
+                setMessages((prev) => {
+                  const next = prev.filter((m) => m.id !== msg.id);
+                  saveOfflineMessages(chatId, next);
+                  return next;
+                });
+                setPinnedMessage((prev) => (prev?.id === msg.id ? null : prev));
+                return;
+              }
+              setMessages((prev) => {
+                const next = prev.map((m) => (m.id === msg.id ? msg : m));
+                saveOfflineMessages(chatId, next);
+                return next;
+              });
+            },
+            (reactionPayload) => {
+              setReactions((prev) => {
+                const msgReactions = { ...(prev[reactionPayload.messageId] ?? {}) };
+                const currentUsers = msgReactions[reactionPayload.emoji] ?? [];
+                if (reactionPayload.action === 'add') {
+                  if (!currentUsers.includes(reactionPayload.userId)) {
+                    msgReactions[reactionPayload.emoji] = [...currentUsers, reactionPayload.userId];
+                  }
+                } else {
+                  msgReactions[reactionPayload.emoji] = currentUsers.filter((id) => id !== reactionPayload.userId);
+                  if (msgReactions[reactionPayload.emoji].length === 0) {
+                    delete msgReactions[reactionPayload.emoji];
+                  }
+                }
+                return { ...prev, [reactionPayload.messageId]: msgReactions };
+              });
+            }
+          );
+        }
+      } catch {
+        if (cachedChatInitial || combinedInitial.length > 0) {
+          setIsChatReady(true);
+        }
+      }
+    };
+
+    void loadChatOnline();
+
+    const handleOnline = () => {
+      void loadChatOnline();
+    };
+    const handleOfflineSynced = (e: Event) => {
+      const detail = (e as CustomEvent<{ chatId?: string; tempId?: string; sent?: Message }>).detail;
+      if (detail?.chatId !== chatId || !detail.tempId) return;
+      setMessages((prev) => {
+        const filtered = prev.filter((m) => m.id !== detail.tempId);
+        const next =
+          detail.sent && !filtered.some((m) => m.id === detail.sent!.id)
+            ? [...filtered, detail.sent].sort(
+                (a, b) => new Date(a.sent_at).getTime() - new Date(b.sent_at).getTime()
+              )
+            : filtered;
+        saveOfflineMessages(chatId, next);
+        return next;
+      });
+    };
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('pixchats:offline_message_synced', handleOfflineSynced);
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('pixchats:offline_message_synced', handleOfflineSynced);
+      unsubscribe?.();
+    };
   }, [chatId, router]);
 
   // Мгновенное отображение новых отправленных сообщений в текущем чате (даже если Realtime задержался)
@@ -1424,6 +1630,33 @@ function ChatWindowInner() {
     typingChannelRef.current = typingChannel;
     globalTypingChannelRef.current = globalTypingCh;
 
+    const applyPartnerRead = (userId?: string, readAt?: string) => {
+      if (!userId || userId === me.id || !readAt) return;
+      const incomingMs = new Date(readAt).getTime();
+      if (!Number.isFinite(incomingMs)) return;
+      setPartnerLastReadAt((prev) => {
+        const prevMs = prev ? new Date(prev).getTime() : 0;
+        return incomingMs > prevMs ? readAt : prev;
+      });
+    };
+
+    const onRealtimeReadReceipt = (e: Event) => {
+      const detail = (e as CustomEvent<{ chatId?: string; userId?: string; readAt?: string }>).detail;
+      if (detail?.chatId === chatId) {
+        applyPartnerRead(detail.userId, detail.readAt);
+      }
+    };
+    window.addEventListener('pixchats:realtime_read_receipt', onRealtimeReadReceipt);
+
+    const onFocusOrVisibility = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        clearUnreadInChatListCache(chatId);
+        void markChatAsRead(me.id, chatId).catch(() => {});
+      }
+    };
+    window.addEventListener('visibilitychange', onFocusOrVisibility);
+    window.addEventListener('focus', onFocusOrVisibility);
+
     typingChannel
       .on('broadcast', { event: 'typing' }, ({ payload }) => {
         if (payload && payload.userId && payload.userId !== me.id) {
@@ -1445,17 +1678,18 @@ function ChatWindowInner() {
         }
       })
       .on('broadcast', { event: 'read-receipt' }, ({ payload }) => {
-        if (payload && payload.userId && payload.userId !== me.id && payload.readAt) {
-          setPartnerLastReadAt(payload.readAt);
+        if (payload && (!payload.chatId || payload.chatId === chatId)) {
+          applyPartnerRead(payload.userId, payload.readAt);
         }
       })
       .subscribe((st) => {
         if (st === 'SUBSCRIBED') {
-          // Сообщаем собеседнику, что мы открыли чат и прочитали сообщения
+          // Сообщаем собеседнику с +2000мс запасом на рассинхрон часов, что мы открыли чат и прочитали сообщения
+          const readIso = new Date(Date.now() + 2000).toISOString();
           typingChannel.send({
             type: 'broadcast',
             event: 'read-receipt',
-            payload: { userId: me.id, readAt: new Date().toISOString() },
+            payload: { chatId, userId: me.id, readAt: readIso },
           });
         }
       });
@@ -1469,14 +1703,17 @@ function ChatWindowInner() {
         { event: '*', schema: 'public', table: 'chat_read_state', filter: `chat_id=eq.${chatId}` },
         (payload: any) => {
           const row = payload.new;
-          if (row && row.user_id !== me.id && row.last_read_at) {
-            setPartnerLastReadAt(row.last_read_at);
+          if (row) {
+            applyPartnerRead(row.user_id, row.last_read_at);
           }
         }
       )
       .subscribe();
 
     return () => {
+      window.removeEventListener('pixchats:realtime_read_receipt', onRealtimeReadReceipt);
+      window.removeEventListener('visibilitychange', onFocusOrVisibility);
+      window.removeEventListener('focus', onFocusOrVisibility);
       supabase.removeChannel(typingChannel);
       supabase.removeChannel(globalTypingCh);
       supabase.removeChannel(readDbChannel);
@@ -1989,11 +2226,62 @@ function ChatWindowInner() {
         : rawDraft;
     const withTtl = ttlSeconds > 0 ? encodeSelfDestructPrefix(ttlSeconds, withTopic) : withTopic;
     const finalText = sendSilentMode ? `__SILENT__:${withTtl}` : withTtl;
+    const replyToId = replyingTo?.id;
     setDraft('');
     saveChatDraft(chatId, '');
     setLastSentByMeAt(Date.now());
-    await sendMessage(chatId, finalText, { replyToId: replyingTo?.id });
     setReplyingTo(null);
+
+    const appendOfflineFallback = () => {
+      const tempId = `offline-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const nowIso = new Date().toISOString();
+      queueOfflineMessage({
+        id: tempId,
+        chatId,
+        text: finalText,
+        replyToId,
+        messageType: 'text',
+        createdAt: Date.now(),
+      });
+      const optimisticMsg: Message = {
+        id: tempId,
+        chat_id: chatId,
+        sender_id: me?.id || '',
+        text: finalText,
+        message_type: 'text',
+        media_path: null,
+        caption: null,
+        caption_position: 'below',
+        sent_at: nowIso,
+        reply_to_id: replyToId ?? null,
+        edited_at: null,
+        is_deleted: false,
+        forwarded_from_chat_id: null,
+      };
+      setMessages((prev) => {
+        const next = [...prev, optimisticMsg];
+        saveOfflineMessages(chatId, next);
+        return next;
+      });
+      setNotice('Нет сети: сообщение сохранено в очередь и отправится автоматически');
+      setTimeout(() => setNotice(null), 2600);
+    };
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      appendOfflineFallback();
+      return;
+    }
+
+    try {
+      await sendMessage(chatId, finalText, { replyToId });
+    } catch (err) {
+      if (isNetworkOrOfflineError(err) || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+        appendOfflineFallback();
+      } else {
+        setNotice('Не удалось отправить сообщение');
+        setTimeout(() => setNotice(null), 2600);
+      }
+    }
   }
 
   async function handlePin(message: Message) {
@@ -2107,8 +2395,11 @@ function ChatWindowInner() {
         .neq('member_role', 'subscriber');
       const ids = (memberRows ?? []).map((r) => r.chat_id).filter((id) => id !== chatId);
       if (ids.length > 0) {
-        const { data: chatRows } = await supabase.from('chats').select('*').in('id', ids);
-        setMyChats(chatRows ?? []);
+        const { data: chatRows } = await supabase
+          .from('chats')
+          .select('id, type, visibility, username, title, description, avatar_url, is_verified, created_by, created_at, pinned_message_id, direct_pair_key')
+          .in('id', ids);
+        setMyChats((chatRows ?? []) as Chat[]);
         const directIds = (chatRows ?? []).filter((c) => c.type === 'direct').map((c) => c.id);
         setForwardPartners(await getDirectChatPartners(directIds, me.id));
       } else {

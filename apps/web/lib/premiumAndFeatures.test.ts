@@ -111,14 +111,18 @@ test('parseProfileAdminEnvelope and parseProfileUserEnvelope preserve cross-devi
       revoked: false,
       note: 'VIP тест',
     },
-    frozen_reason: 'Проверка безопасности',
+    penaltyMeta: {
+      banReason: null,
+      frozenReason: 'Проверка безопасности',
+      moderatorComment: null,
+    },
   })}`;
 
   const parsedAdm = parseProfileAdminEnvelope(adminEnvRaw);
   assert.ok(parsedAdm.premium);
   assert.equal(parsedAdm.premium?.userId, 'u_cross_device');
   assert.equal(parsedAdm.premium?.expiresAt, null);
-  assert.equal(parsedAdm.frozen_reason, 'Проверка безопасности');
+  assert.equal(parsedAdm.penaltyMeta?.frozenReason, 'Проверка безопасности');
 
   const userEnvRaw = `pxext:v1:${JSON.stringify({
     birthDate: '2000-05-15',
@@ -146,4 +150,22 @@ test('parseProfileAdminEnvelope and parseProfileUserEnvelope preserve cross-devi
   });
   assert.equal(hydratedRow.frozen_reason, 'Проверка безопасности');
 });
+
+test('extractReadWatermarks extracts valid chat read watermarks and skips invalid timestamps', async () => {
+  const { extractReadWatermarks, serializeProfileUserEnvelope } = await import('@pixchats/core');
+  const raw = serializeProfileUserEnvelope({
+    readWatermarks: {
+      'chat-1': '2026-12-10T10:15:30.000Z',
+      'chat-bad': 'not-a-date',
+    },
+  });
+  const marks = extractReadWatermarks({
+    id: 'u_reader',
+    signed_prekey_signature: raw,
+  } as any);
+  assert.equal(marks['chat-1'], '2026-12-10T10:15:30.000Z');
+  assert.equal(marks['chat-bad'], undefined);
+  assert.deepEqual(extractReadWatermarks(null), {});
+});
+
 

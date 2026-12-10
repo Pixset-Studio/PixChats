@@ -42,62 +42,130 @@ export default function FriendsPage() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  const FRIENDS_CACHE_PREFIX = 'pixchats:offline_friends_v1:';
+
+  function loadFriendsCache(userId: string) {
+    if (typeof window === 'undefined' || !userId) return;
+    try {
+      const raw = localStorage.getItem(`${FRIENDS_CACHE_PREFIX}${userId}`);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as {
+        friends?: FriendWithProfile[];
+        incoming?: FriendWithProfile[];
+        outgoing?: FriendWithProfile[];
+      };
+      if (Array.isArray(parsed.friends)) setFriends(parsed.friends);
+      if (Array.isArray(parsed.incoming)) setIncoming(parsed.incoming);
+      if (Array.isArray(parsed.outgoing)) setOutgoing(parsed.outgoing);
+    } catch {}
+  }
+
+  function saveFriendsCache(
+    userId: string,
+    f: FriendWithProfile[],
+    inc: FriendWithProfile[],
+    out: FriendWithProfile[]
+  ) {
+    if (typeof window === 'undefined' || !userId) return;
+    try {
+      localStorage.setItem(
+        `${FRIENDS_CACHE_PREFIX}${userId}`,
+        JSON.stringify({ friends: f, incoming: inc, outgoing: out })
+      );
+    } catch {}
+  }
+
   async function loadLastSeenLabels(viewerId: string, profiles: Profile[]) {
-    const entries = await Promise.all(
-      profiles.map(async (p) => [p.id, await resolveLastSeenLabel(p, viewerId)] as const)
-    );
-    setLastSeenLabels((prev) => ({ ...prev, ...Object.fromEntries(entries) }));
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    try {
+      const entries = await Promise.all(
+        profiles.map(async (p) => [p.id, await resolveLastSeenLabel(p, viewerId)] as const)
+      );
+      setLastSeenLabels((prev) => ({ ...prev, ...Object.fromEntries(entries) }));
+    } catch {}
   }
 
   async function reload(userId: string) {
-    const f = await getFriends(userId);
-    const inc = await getIncomingRequests(userId);
-    const out = await getOutgoingRequests(userId);
-    setFriends(f);
-    setIncoming(inc);
-    setOutgoing(out);
-    await syncExtendedProfilesFromCloud(false);
-    await loadLastSeenLabels(userId, [
-      ...f.map((x) => x.friend_profile),
-      ...inc.map((x) => x.friend_profile),
-      ...out.map((x) => x.friend_profile),
-    ]);
+    loadFriendsCache(userId);
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    try {
+      const [f, inc, out] = await Promise.all([
+        getFriends(userId),
+        getIncomingRequests(userId),
+        getOutgoingRequests(userId),
+      ]);
+      setFriends(f);
+      setIncoming(inc);
+      setOutgoing(out);
+      saveFriendsCache(userId, f, inc, out);
+      await syncExtendedProfilesFromCloud(false).catch(() => {});
+      await loadLastSeenLabels(userId, [
+        ...f.map((x) => x.friend_profile),
+        ...inc.map((x) => x.friend_profile),
+        ...out.map((x) => x.friend_profile),
+      ]);
+    } catch {
+      // В офлайне оставляем кэшированный список друзей
+    }
   }
 
   useEffect(() => {
     let channel: any;
-    (async () => {
-      const active = await hasActiveSession();
-      if (!active) {
-        router.push('/login/');
-        return;
-      }
-      const profile = await getCurrentProfile();
-      if (!profile) {
-        router.push('/complete-profile/');
-        return;
-      }
-      if (isBanned(profile)) {
-        router.push('/banned/');
-        return;
-      }
-      setMe(profile);
-      await reload(profile.id);
+    let activeProfileId = '';
+    const onOnline = () => {
+      if (activeProfileId) void reload(activeProfileId);
+    };
+    window.addEventListener('online', onOnline);
 
-      const supabase = getSupabaseClient();
-      channel = supabase
-        .channel(`realtime-friends-${profile.id}`)
-        .on(
-          'postgres_changes',
-          { event: '*', schema: 'public', table: 'friendships' },
-          () => {
-            reload(profile.id);
-          }
-        )
-        .subscribe();
+    (async () => {
+      try {
+        const active = await hasActiveSession();
+        if (!active) {
+          router.push('/login/');
+          return;
+        }
+        const profile = (await getCurrentProfile()) ?? getCachedCurrentProfile();
+        if (!profile) {
+          router.push('/complete-profile/');
+          return;
+        }
+        if (isBanned(profile)) {
+          router.push('/banned/');
+          return;
+        }
+        activeProfileId = profile.id;
+        setMe(profile);
+        await reload(profile.id);
+
+        if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+          const supabase = getSupabaseClient();
+          channel = supabase
+            .channel(`realtime-friends-${profile.id}`)
+            .on(
+              'postgres_changes',
+              { event: '*', schema: 'public', table: 'friendships' },
+              (payload: any) => {
+                const row = payload?.new || payload?.old;
+                if (row?.requester_id && row.requester_id !== profile.id && row.addressee_id !== profile.id) {
+                  return;
+                }
+                void reload(profile.id);
+              }
+            )
+            .subscribe();
+        }
+      } catch {
+        const fallback = getCachedCurrentProfile();
+        if (fallback) {
+          activeProfileId = fallback.id;
+          setMe(fallback);
+          loadFriendsCache(fallback.id);
+        }
+      }
     })();
 
     return () => {
+      window.removeEventListener('online', onOnline);
       if (channel) {
         const supabase = getSupabaseClient();
         supabase.removeChannel(channel);

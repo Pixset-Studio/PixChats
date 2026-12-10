@@ -1804,6 +1804,26 @@ export function CallManager() {
       globalCallChannelRef.current = globalCallChannel;
     };
 
+    const cleanupCallSubscriptions = () => {
+      currentSubscribedUserId = null;
+      setMe(null);
+      meRef.current = null;
+      const supabase = getSupabaseClient();
+      if (personalCallChannel) {
+        try {
+          supabase.removeChannel(personalCallChannel);
+        } catch {}
+        personalCallChannel = null;
+      }
+      if (globalCallChannel) {
+        try {
+          supabase.removeChannel(globalCallChannel);
+        } catch {}
+        globalCallChannel = null;
+      }
+      globalCallChannelRef.current = null;
+    };
+
     const cached = getCachedCurrentProfile();
     if (cached) {
       setupSubscriptionsForProfile(cached);
@@ -1814,9 +1834,14 @@ export function CallManager() {
     });
 
     const supabase = getSupabaseClient();
-    const { data: authSub } = supabase.auth.onAuthStateChange(() => {
+    const { data: authSub } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === 'SIGNED_OUT' || !session?.user?.id) {
+        cleanupCallSubscriptions();
+        return;
+      }
       void getCurrentProfile(true).then((prof) => {
         if (prof) setupSubscriptionsForProfile(prof);
+        else cleanupCallSubscriptions();
       });
     });
 

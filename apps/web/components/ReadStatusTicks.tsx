@@ -22,7 +22,7 @@ export function ReadStatusTicks({
   color,
 }: ReadStatusTicksProps) {
   const isRead = status === 'read';
-  const strokeColor = color ?? (isRead ? 'var(--accent)' : 'var(--text-muted)');
+  const strokeColor = color ?? (isRead ? 'var(--read-tick, #38bdf8)' : 'var(--text-muted)');
 
   if (!isRead) {
     return (

@@ -433,10 +433,15 @@ export function startDeviceSessionMonitor(
     });
 
   const interval = setInterval(() => {
-    void syncAndGetAccountDevices(userId).then(({ revokedCurrent }) => {
-      if (revokedCurrent) {
-        void handleRevoke();
-      }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    void import('@pixchats/core').then(({ getQuotaGuardSnapshot }) => {
+      if (getQuotaGuardSnapshot().ecoMode) return;
+      void syncAndGetAccountDevices(userId).then(({ revokedCurrent }) => {
+        if (revokedCurrent) {
+          void handleRevoke();
+        }
+      });
     });
   }, 30 * 60 * 1000);
 

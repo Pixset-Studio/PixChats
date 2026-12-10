@@ -1,10 +1,14 @@
 import { getSupabaseClient } from './supabaseClient';
-import { isMessageDeletedForMe } from './messages';
+import { getQuotaGuardSnapshot } from './quotaGuard';
+import { isMessageDeletedForMe, safeBroadcastOnChannel } from './messages';
+import { updateProfileUserEnvelope } from './admin';
 
 const LOCAL_READ_STATE_KEY = 'pixchats:local_read_state_v2';
 
 // Кэш состояния прочитанности и счётчиков непрочитанных в памяти для снижения запросов к Supabase на >90%
 const lastSyncedDbReadAtMap = new Map<string, number>();
+const lastSyncedWatermarkAtMap = new Map<string, number>();
+const lastBroadcastReadAtMap = new Map<string, number>();
 let unreadCountsCache: {
   userId: string;
   key: string;
@@ -42,8 +46,8 @@ function setLocalReadState(userId: string, chatId: string, isoTimestamp: string)
 }
 
 /**
- * Отметить чат прочитанным (вызывается при открытии окна чата и при получении сообщения в открытом чате).
- * Мгновенно сбрасывает счётчик непрочитанных локально и экономно синхронизирует chat_read_state с БД без лишних запросов.
+ * Отметить чат прочитанным (вызывается при открытии окна чата, фокусе вкладки и получении сообщения в активном чате).
+ * Мгновенно сбрасывает счётчик непрочитанных локально, шлёт Realtime read-receipt и экономно синхронизирует статус с БД.
  */
 export async function markChatAsRead(userId: string, chatId: string, latestMessageSentAt?: string): Promise<void> {
   if (!userId || !chatId) return;
@@ -68,10 +72,24 @@ export async function markChatAsRead(userId: string, chatId: string, latestMessa
     );
   }
 
-  // Троттлинг записи в БД: если мы уже синхронизировали этот чат недавно (< 20 сек назад) и нет более нового сообщения, пропускаем запрос к Supabase
   const cacheKey = `${userId}:${chatId}`;
+  const prevBroadcastMs = lastBroadcastReadAtMap.get(cacheKey) || 0;
+  if (!prevBroadcastMs || nowMs - prevBroadcastMs >= 1500 || (Number.isFinite(hintMs) && hintMs > prevBroadcastMs)) {
+    lastBroadcastReadAtMap.set(cacheKey, targetMs);
+    const receiptPayload = { chatId, userId, readAt: initialIso };
+    safeBroadcastOnChannel(`typing:${chatId}`, 'read-receipt', receiptPayload);
+    safeBroadcastOnChannel('pixchats-messages-global', 'read-receipt', receiptPayload);
+  }
+
+  // Троттлинг записи в БД: если мы уже синхронизировали этот чат недавно (< 20 сек назад) и нет более нового сообщения, пропускаем запрос к Supabase
   const prevSyncedMs = lastSyncedDbReadAtMap.get(cacheKey) || 0;
   if (prevSyncedMs > 0 && nowMs - prevSyncedMs < 20_000 && (!hintMs || hintMs <= prevSyncedMs)) {
+    return;
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return;
+  }
+  if (getQuotaGuardSnapshot().ecoMode) {
     return;
   }
   lastSyncedDbReadAtMap.set(cacheKey, targetMs);
@@ -94,6 +112,28 @@ export async function markChatAsRead(userId: string, chatId: string, latestMessa
         );
     }
   } catch {}
+
+  // Параллельный облачный фолбэк readWatermarks в signed_prekey_signature (максимум раз в 45 сек для экономии квоты profiles)
+  const prevWmMs = lastSyncedWatermarkAtMap.get(cacheKey) || 0;
+  if (prevWmMs === 0 || nowMs - prevWmMs >= 45_000) {
+    lastSyncedWatermarkAtMap.set(cacheKey, nowMs);
+    try {
+      await updateProfileUserEnvelope(userId, (prev) => {
+        const nextMarks: Record<string, string> = { ...(prev.readWatermarks || {}) };
+        const prevChatMs = nextMarks[chatId] ? new Date(nextMarks[chatId]).getTime() : 0;
+        if (!Number.isFinite(prevChatMs) || targetMs > prevChatMs) {
+          nextMarks[chatId] = initialIso;
+        }
+        const entries = Object.entries(nextMarks)
+          .sort((a, b) => new Date(b[1]).getTime() - new Date(a[1]).getTime())
+          .slice(0, 35);
+        return {
+          ...prev,
+          readWatermarks: Object.fromEntries(entries),
+        };
+      });
+    } catch {}
+  }
 }
 
 /**

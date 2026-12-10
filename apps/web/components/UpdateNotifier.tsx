@@ -1,12 +1,26 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { detectRuntimePlatform } from '../lib/nativePlatform';
+import {
+  buildParsedReleaseNotes,
+  extractReleaseMetadata,
+  type ChangelogCategoryKind,
+} from '../lib/changelog';
+import {
+  CheckCircleIcon,
+  DownloadIcon,
+  PackageIcon,
+  RefreshIcon,
+  ShieldIcon,
+  SparklesIcon,
+  WrenchIcon,
+} from './Icons';
 
 const CURRENT_VERSION = process.env.NEXT_PUBLIC_APP_VERSION || '0.2.0';
 const CURRENT_BUILD_SHA = (process.env.NEXT_PUBLIC_BUILD_SHA || '').trim();
-const CURRENT_BUILD_TIMESTAMP = (process.env.NEXT_PUBLIC_BUILD_TIMESTAMP || '').trim();
 const GITHUB_REPO = 'Pixset-Studio/PixChats';
+const CHANGELOG_RAW_URL = `https://raw.githubusercontent.com/${GITHUB_REPO}/main/CHANGELOG.md`;
 
 export function triggerManualUpdateCheck(): void {
   if (typeof window === 'undefined') return;
@@ -48,42 +62,31 @@ function isNewerSemver(latest: string, current: string): boolean {
   return false;
 }
 
-function extractMetaFromBody(body: string) {
-  const versionMatch =
-    body.match(/Версия:\s*v?([0-9]+\.[0-9]+\.[0-9]+)/i) ||
-    body.match(/Version:\s*v?([0-9]+\.[0-9]+\.[0-9]+)/i);
-  const commitMatch = body.match(/Commit:\s*([a-f0-9]{7,40})/i);
-  const timeMatch = body.match(/Build-Time:\s*([^\s\n]+)/i);
-
-  // Извлекаем пункты «Что нового» из текста релиза
-  const lines = body
-    .split('\n')
-    .map((l) => l.trim())
-    .filter((l) => {
-      if (!l) return false;
-      if (/^(---|###|📦|Актуальная сборка)/i.test(l)) return false;
-      if (/^-\s*(Версия|Version|Commit|Build-Time):/i.test(l)) return false;
-      return true;
-    })
-    .map((l) => l.replace(/^[•*-]\s*/, '').trim())
-    .filter(Boolean);
-
-  return {
-    version: versionMatch ? versionMatch[1] : null,
-    commitSha: commitMatch ? commitMatch[1].toLowerCase() : null,
-    buildTime: timeMatch ? timeMatch[1] : null,
-    changelogItems: lines,
-  };
-}
-
 function normalizeVersionString(v: string): string {
   const m = v.match(/([0-9]+\.[0-9]+\.[0-9]+)/);
   return m ? m[1] : v.replace(/^[^0-9]*/i, '').trim();
 }
 
+function renderCategoryIcon(kind: ChangelogCategoryKind) {
+  switch (kind) {
+    case 'new':
+      return <SparklesIcon size={14} />;
+    case 'improved':
+      return <WrenchIcon size={14} />;
+    case 'fixed':
+      return <CheckCircleIcon size={14} />;
+    case 'security':
+      return <ShieldIcon size={14} />;
+    default:
+      return <PackageIcon size={14} />;
+  }
+}
+
 export function UpdateNotifier() {
   const [release, setRelease] = useState<GitHubRelease | null>(null);
+  const [repoChangelogMd, setRepoChangelogMd] = useState<string | null>(null);
   const [showModal, setShowModal] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
   const [isUpToDateModal, setIsUpToDateModal] = useState(false);
   const [updating, setUpdating] = useState(false);
   const [progressPercent, setProgressPercent] = useState<number>(0);
@@ -104,7 +107,7 @@ export function UpdateNotifier() {
           ? apkAsset
           : exeAsset || apkAsset;
 
-    const meta = extractMetaFromBody(rel.body || '');
+    const meta = extractReleaseMetadata(rel.body || '');
     const remoteVer = normalizeVersionString(meta.version || rel.tag_name || rel.name || CURRENT_VERSION);
     const releaseSignature = `${remoteVer}:${meta.commitSha || rel.tag_name}`;
     localStorage.setItem('pixchats:installed_release_sig', releaseSignature);
@@ -180,6 +183,16 @@ export function UpdateNotifier() {
 
     window.addEventListener('pixchats:update_progress', onProgress);
 
+    async function fetchRepoChangelogSafe(): Promise<string | null> {
+      try {
+        const res = await fetch(CHANGELOG_RAW_URL, { cache: 'no-store' });
+        if (!res.ok) return null;
+        return await res.text();
+      } catch {
+        return null;
+      }
+    }
+
     async function checkForUpdates(isManual = false) {
       const currentPlat = detectRuntimePlatform();
       if (currentPlat === 'web' && !isManual) {
@@ -187,18 +200,42 @@ export function UpdateNotifier() {
       }
 
       try {
-        const res = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=5`, {
-          headers: { Accept: 'application/vnd.github.v3+json' },
-          cache: 'no-store',
-        });
-        if (!res.ok) return;
-        const list: GitHubRelease[] = await res.json();
+        const [relRes, changelogText] = await Promise.all([
+          fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=5`, {
+            headers: { Accept: 'application/vnd.github.v3+json' },
+            cache: 'no-store',
+          }),
+          fetchRepoChangelogSafe(),
+        ]);
+
+        if (changelogText) {
+          setRepoChangelogMd(changelogText);
+        }
+
+        if (!relRes.ok) {
+          if (isManual) {
+            setRelease({
+              id: 0,
+              tag_name: `v${CURRENT_VERSION}`,
+              name: `PixChats v${CURRENT_VERSION}`,
+              body: '',
+              html_url: `https://github.com/${GITHUB_REPO}/releases`,
+              assets: [],
+            });
+            setIsUpToDateModal(true);
+            setShowHistory(false);
+            setShowModal(true);
+          }
+          return;
+        }
+
+        const list: GitHubRelease[] = await relRes.json();
         if (!Array.isArray(list) || list.length === 0) return;
 
         const latestRel = list[0];
         if (!latestRel) return;
 
-        const meta = extractMetaFromBody(latestRel.body || '');
+        const meta = extractReleaseMetadata(latestRel.body || '');
         const mySha = CURRENT_BUILD_SHA.toLowerCase();
         const remoteVer = normalizeVersionString(meta.version || latestRel.tag_name || latestRel.name || '');
         const currentVer = normalizeVersionString(CURRENT_VERSION);
@@ -207,7 +244,6 @@ export function UpdateNotifier() {
         const releaseSignature = `${remoteVer}:${meta.commitSha || latestRel.tag_name}`;
         const installedSig = localStorage.getItem('pixchats:installed_release_sig');
 
-        // Проверяем: совпадает ли коммит или версия с уже установленной
         const isSameCommit =
           Boolean(mySha && meta.commitSha) &&
           (mySha.startsWith(meta.commitSha!) || meta.commitSha!.startsWith(mySha));
@@ -216,8 +252,6 @@ export function UpdateNotifier() {
           (!isNewerSemver(remoteVer, currentVer) ||
             (Boolean(installedVer) && !isNewerSemver(remoteVer, installedVer)));
 
-        // Обновление требуется ТОЛЬКО если в релизе строго более новая семантическая версия
-        // ИЛИ если известен другой коммит при более новой версии
         let needsUpdate = false;
         if (!isSameCommit && !isSameOrOlderVersion) {
           if (remoteVer && isNewerSemver(remoteVer, currentVer)) {
@@ -231,7 +265,6 @@ export function UpdateNotifier() {
           needsUpdate = false;
         }
 
-        // Если версия совпадает или не новее текущей — запоминаем её как актуальную, чтобы не предлагать скачать ту же самую версию
         if (!needsUpdate) {
           localStorage.setItem('pixchats:installed_release_sig', releaseSignature);
           if (remoteVer) {
@@ -242,22 +275,35 @@ export function UpdateNotifier() {
           if (isManual) {
             setRelease(latestRel);
             setIsUpToDateModal(true);
+            setShowHistory(false);
             setShowModal(true);
           }
           return;
         }
 
-        // Если действительно вышла более новая версия:
         setIsUpToDateModal(false);
+        setShowHistory(false);
         setRelease(latestRel);
         setShowModal(true);
 
-        // На ПК и телефоне сразу автоматически запускаем скачивание и самоустановку новой версии
         if (currentPlat === 'desktop-exe' || currentPlat === 'android-apk') {
           void executeAutoInstall(latestRel, currentPlat);
         }
       } catch {
-        // Оффлайн или лимит GitHub API — тихо игнорируем
+        // Оффлайн или лимит GitHub API — при ручной проверке показываем локальный Changelog
+        if (isManual) {
+          setRelease({
+            id: 0,
+            tag_name: `v${CURRENT_VERSION}`,
+            name: `PixChats v${CURRENT_VERSION}`,
+            body: '',
+            html_url: `https://github.com/${GITHUB_REPO}/releases`,
+            assets: [],
+          });
+          setIsUpToDateModal(true);
+          setShowHistory(false);
+          setShowModal(true);
+        }
       }
     }
 
@@ -274,26 +320,26 @@ export function UpdateNotifier() {
     };
   }, []);
 
-  if (!showModal || !release) return null;
+  const parsedNotes = useMemo(() => {
+    if (!release) return null;
+    const rawVer = extractReleaseMetadata(release.body || '').version || release.tag_name || CURRENT_VERSION;
+    return buildParsedReleaseNotes({
+      releaseBody: release.body,
+      repoChangelogMd,
+      targetVersion: normalizeVersionString(rawVer),
+    });
+  }, [release, repoChangelogMd]);
 
-  const meta = extractMetaFromBody(release.body || '');
+  if (!showModal || !release || !parsedNotes) return null;
+
   const versionNumber = normalizeVersionString(
-    meta.version || release.tag_name || release.name || CURRENT_VERSION
+    parsedNotes.meta.version || release.tag_name || release.name || CURRENT_VERSION
   );
   const displayVersion = `v${versionNumber}`;
   const releaseTitle =
     release.name && !release.name.toLowerCase().includes('lastest')
       ? release.name
       : `PixChats ${displayVersion}`;
-
-  const changelogItems =
-    meta.changelogItems.length > 0
-      ? meta.changelogItems
-      : [
-          'Полностью автоматическое скачивание и самоустановка обновлений на ПК (.exe) и Android (.apk)',
-          'Управление активными устройствами и сессиями в настройках аккаунта',
-          'Полное бесследное удаление сообщений («Удалить у меня» и «Удалить у всех»)',
-        ];
 
   const exeAsset = release.assets?.find((a) => a.name.toLowerCase().endsWith('.exe'));
   const apkAsset = release.assets?.find((a) => a.name.toLowerCase().endsWith('.apk'));
@@ -307,17 +353,31 @@ export function UpdateNotifier() {
   return (
     <div className="update-modal-overlay" onClick={() => !updating && setShowModal(false)}>
       <div className="update-modal-card" onClick={(e) => e.stopPropagation()}>
-        <div className="update-badge">
-          {isUpToDateModal
-            ? `✅ Актуальная версия · v${CURRENT_VERSION}`
-            : updating
-              ? `⚡ Автообновление · ${releaseTitle}`
-              : `🚀 Новая версия · ${releaseTitle}`}
+        <div
+          className="update-badge"
+          style={{ display: 'inline-flex', alignItems: 'center', gap: 6, textDecoration: 'none' }}
+        >
+          {isUpToDateModal ? (
+            <>
+              <CheckCircleIcon size={14} />
+              <span>Актуальная версия · v{CURRENT_VERSION}</span>
+            </>
+          ) : updating ? (
+            <>
+              <RefreshIcon size={14} />
+              <span>Автообновление · {releaseTitle}</span>
+            </>
+          ) : (
+            <>
+              <SparklesIcon size={14} />
+              <span>Новая версия · {releaseTitle}</span>
+            </>
+          )}
         </div>
 
         <h3 style={{ margin: '0 0 6px', fontSize: 19, fontFamily: 'var(--font-display)' }}>
           {isUpToDateModal
-            ? `У вас установлена последняя версия PixChats`
+            ? 'У вас установлена последняя версия PixChats'
             : updating
               ? `Автоматическое обновление до ${releaseTitle}`
               : `Доступно обновление ${releaseTitle}`}
@@ -325,11 +385,13 @@ export function UpdateNotifier() {
         <p style={{ margin: '0 0 12px', fontSize: 12.5, color: 'var(--text-muted)', lineHeight: 1.45 }}>
           {isUpToDateModal ? (
             <>
-              Установлена актуальная сборка <b style={{ color: 'var(--accent)' }}>v{CURRENT_VERSION}</b>. Скачивать обновление не требуется.
+              Установлена актуальная сборка <b style={{ color: 'var(--accent)' }}>v{CURRENT_VERSION}</b>. Скачивать
+              обновление не требуется.
             </>
           ) : (
             <>
-              Текущая версия: <b>v{CURRENT_VERSION}</b> → Новая версия: <b style={{ color: 'var(--accent)' }}>{displayVersion}</b>.{' '}
+              Текущая версия: <b>v{CURRENT_VERSION}</b> → Новая версия:{' '}
+              <b style={{ color: 'var(--accent)' }}>{displayVersion}</b>.{' '}
               {platform === 'desktop-exe'
                 ? 'Обновление скачивается и устанавливается автоматически в фоновом режиме, после чего приложение само перезапустится.'
                 : platform === 'android-apk'
@@ -361,10 +423,18 @@ export function UpdateNotifier() {
                 color: 'var(--accent)',
               }}
             >
-              <span>
-                {progressStatus === 'installing'
-                  ? '⚙️ Автоматическая установка обновления…'
-                  : '⬇️ Автоматическое скачивание обновления…'}
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                {progressStatus === 'installing' ? (
+                  <>
+                    <WrenchIcon size={14} />
+                    <span>Автоматическая установка обновления…</span>
+                  </>
+                ) : (
+                  <>
+                    <DownloadIcon size={14} />
+                    <span>Автоматическое скачивание обновления…</span>
+                  </>
+                )}
               </span>
               <span>{progressPercent}%</span>
             </div>
@@ -389,7 +459,7 @@ export function UpdateNotifier() {
           </div>
         )}
 
-        {/* Блок «Что нового» */}
+        {/* Структурированный Changelog */}
         <div
           style={{
             padding: '12px 14px',
@@ -404,32 +474,137 @@ export function UpdateNotifier() {
               fontSize: 12.5,
               fontWeight: 700,
               color: 'var(--accent)',
-              marginBottom: 8,
+              marginBottom: 10,
               display: 'flex',
               alignItems: 'center',
-              gap: 6,
+              justifyContent: 'space-between',
+              gap: 8,
             }}
           >
-            <span>✨ Что нового в {displayVersion}:</span>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <SparklesIcon size={15} />
+              <span>Что изменилось в {displayVersion}:</span>
+            </span>
+            {parsedNotes.history.length > 0 && (
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => setShowHistory((prev) => !prev)}
+                style={{
+                  width: 'auto',
+                  padding: '2px 8px',
+                  fontSize: 11,
+                  color: 'var(--accent)',
+                  textDecoration: 'none',
+                }}
+              >
+                {showHistory ? 'Скрыть историю' : 'История версий'}
+              </button>
+            )}
           </div>
-          <ul
+
+          <div
             style={{
-              margin: 0,
-              paddingLeft: 18,
-              fontSize: 12.5,
-              color: 'var(--text)',
-              lineHeight: 1.5,
-              maxHeight: 150,
+              maxHeight: 210,
               overflowY: 'auto',
               display: 'flex',
               flexDirection: 'column',
-              gap: 4,
+              gap: 10,
+              paddingRight: 2,
             }}
           >
-            {changelogItems.map((item, idx) => (
-              <li key={idx}>{item}</li>
+            {parsedNotes.currentSections.map((section, sIdx) => (
+              <div key={`${section.title}-${sIdx}`}>
+                <div
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 5,
+                    fontSize: 11.5,
+                    fontWeight: 700,
+                    color: 'var(--accent)',
+                    marginBottom: 4,
+                  }}
+                >
+                  {renderCategoryIcon(section.kind)}
+                  <span>{section.title}</span>
+                </div>
+                <ul
+                  style={{
+                    margin: 0,
+                    paddingLeft: 18,
+                    fontSize: 12.5,
+                    color: 'var(--text)',
+                    lineHeight: 1.48,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 3,
+                  }}
+                >
+                  {section.items.map((item, iIdx) => (
+                    <li key={iIdx}>{item}</li>
+                  ))}
+                </ul>
+              </div>
             ))}
-          </ul>
+
+            {showHistory &&
+              parsedNotes.history.map((relHist, hIdx) => (
+                <div
+                  key={`${relHist.version}-${hIdx}`}
+                  style={{
+                    paddingTop: 8,
+                    borderTop: '1px solid rgba(255, 212, 0, 0.16)',
+                  }}
+                >
+                  <div
+                    style={{
+                      fontSize: 12,
+                      fontWeight: 700,
+                      color: 'var(--text-muted)',
+                      marginBottom: 6,
+                    }}
+                  >
+                    {relHist.version === 'Unreleased' ? 'Текущие изменения' : `v${relHist.version}`}
+                    {relHist.date ? ` (${relHist.date})` : ''}
+                  </div>
+                  {relHist.sections.map((sec, scIdx) => (
+                    <div key={scIdx} style={{ marginBottom: 6 }}>
+                      <div
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 5,
+                          fontSize: 11,
+                          fontWeight: 700,
+                          color: 'var(--accent)',
+                          marginBottom: 3,
+                        }}
+                      >
+                        {renderCategoryIcon(sec.kind)}
+                        <span>{sec.title}</span>
+                      </div>
+                      <ul
+                        style={{
+                          margin: 0,
+                          paddingLeft: 18,
+                          fontSize: 12,
+                          color: 'var(--text-muted)',
+                          lineHeight: 1.42,
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 2,
+                        }}
+                      >
+                        {sec.items.map((it, itIdx) => (
+                          <li key={itIdx}>{it}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  ))}
+                </div>
+              ))}
+          </div>
         </div>
 
         {!isUpToDateModal && targetAsset && (
@@ -447,8 +622,19 @@ export function UpdateNotifier() {
               gap: 8,
             }}
           >
-            <span style={{ fontWeight: 600, color: 'var(--accent)' }}>
-              📦 {targetAsset.name} ({displayVersion})
+            <span
+              style={{
+                fontWeight: 600,
+                color: 'var(--accent)',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+              }}
+            >
+              <PackageIcon size={14} />
+              <span>
+                {targetAsset.name} ({displayVersion})
+              </span>
             </span>
             {targetAsset.size > 0 && (
               <span style={{ color: 'var(--text-muted)', fontSize: 11.5 }}>
@@ -463,7 +649,7 @@ export function UpdateNotifier() {
             <button
               type="button"
               className="btn btn-primary"
-              style={{ width: '100%', padding: '11px 18px', fontWeight: 700 }}
+              style={{ width: '100%', padding: '11px 18px', fontWeight: 700, color: '#000000' }}
               onClick={() => setShowModal(false)}
             >
               Отлично
@@ -481,15 +667,37 @@ export function UpdateNotifier() {
               <button
                 type="button"
                 className="btn btn-primary"
-                style={{ flex: 1, padding: '11px 18px', fontWeight: 700 }}
+                style={{
+                  flex: 1,
+                  padding: '11px 18px',
+                  fontWeight: 700,
+                  color: '#000000',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 6,
+                }}
                 onClick={() => void executeAutoInstall(release, platform)}
                 disabled={updating}
               >
-                {updating
-                  ? progressStatus === 'installing'
-                    ? '⚙️ Устанавливается автоматически…'
-                    : `⏳ Скачивание (${progressPercent}%)…`
-                  : `🔄 Установить ${displayVersion} сейчас`}
+                {updating ? (
+                  progressStatus === 'installing' ? (
+                    <>
+                      <WrenchIcon size={15} style={{ color: '#000000' }} />
+                      <span>Устанавливается автоматически…</span>
+                    </>
+                  ) : (
+                    <>
+                      <DownloadIcon size={15} style={{ color: '#000000' }} />
+                      <span>Скачивание ({progressPercent}%)…</span>
+                    </>
+                  )
+                ) : (
+                  <>
+                    <RefreshIcon size={15} style={{ color: '#000000' }} />
+                    <span>Установить {displayVersion} сейчас</span>
+                  </>
+                )}
               </button>
             </>
           )}

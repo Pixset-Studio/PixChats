@@ -1,4 +1,5 @@
 export * from './supabaseClient';
+export * from './quotaGuard';
 export * from './auth';
 export * from './types';
 export * from './chats';

@@ -204,6 +204,58 @@ let memoryProfileFetchedAt = 0;
 let lastSeenUpdatedAt = 0;
 let inflightProfilePromise: Promise<Profile | null> | null = null;
 
+export function isBrowserOffline(): boolean {
+  return typeof navigator !== 'undefined' && navigator.onLine === false;
+}
+
+export function isNetworkOrOfflineError(err: unknown): boolean {
+  if (isBrowserOffline()) return true;
+  if (!err || typeof err !== 'object') {
+    const msg = typeof err === 'string' ? err.toLowerCase() : '';
+    return msg.includes('fetch') || msg.includes('network') || msg.includes('offline');
+  }
+  const anyErr = err as { name?: string; message?: string; status?: number; code?: string };
+  const name = (anyErr.name || '').toLowerCase();
+  const message = (anyErr.message || '').toLowerCase();
+  if (anyErr.status === 0) return true;
+  if (name.includes('authretryablefetcherror') || name.includes('typeerror')) return true;
+  return (
+    message.includes('failed to fetch') ||
+    message.includes('networkerror') ||
+    message.includes('network request failed') ||
+    message.includes('load failed') ||
+    message.includes('err_internet') ||
+    message.includes('econnrefused') ||
+    message.includes('enotfound') ||
+    message.includes('etimedout') ||
+    message.includes('timeout') ||
+    message.includes('fetch')
+  );
+}
+
+export function hasStoredSupabaseAuthSession(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key || !/^sb-.*-auth-token$/i.test(key)) continue;
+      const raw = localStorage.getItem(key);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw);
+      const tokenObj = parsed?.currentSession ?? parsed?.session ?? parsed;
+      if (
+        tokenObj &&
+        (typeof tokenObj.refresh_token === 'string' ||
+          typeof tokenObj.access_token === 'string' ||
+          typeof tokenObj.user?.id === 'string')
+      ) {
+        return true;
+      }
+    }
+  } catch {}
+  return false;
+}
+
 export function getCachedCurrentProfile(): Profile | null {
   if (memoryCachedProfile) return memoryCachedProfile;
   if (typeof window === 'undefined') return null;
@@ -235,6 +287,11 @@ export function setCachedCurrentProfile(profile: Profile | null): void {
 
 export async function signOut() {
   setCachedCurrentProfile(null);
+  if (typeof window !== 'undefined') {
+    try {
+      localStorage.removeItem('pixchats:chat_list_cache_v1');
+    } catch {}
+  }
   const supabase = getSupabaseClient();
   const { error } = await supabase.auth.signOut();
   if (error) throw error;
@@ -306,7 +363,14 @@ export async function ensureKeyBundle(profile: Profile): Promise<void> {
 
 export async function getCurrentProfile(forceRefresh = false): Promise<Profile | null> {
   const now = Date.now();
-  if (!forceRefresh && memoryCachedProfile && now - memoryProfileFetchedAt < 180_000) {
+  const cachedOffline = getCachedCurrentProfile();
+
+  // В офлайн-режиме никогда не выкидываем пользователя и мгновенно отдаём кэшированный профиль
+  if (isBrowserOffline()) {
+    return cachedOffline;
+  }
+
+  if (!forceRefresh && memoryCachedProfile && memoryProfileFetchedAt > 0 && now - memoryProfileFetchedAt < 180_000) {
     return memoryCachedProfile;
   }
 
@@ -317,14 +381,42 @@ export async function getCurrentProfile(forceRefresh = false): Promise<Profile |
   inflightProfilePromise = (async () => {
     try {
       const supabase = getSupabaseClient();
-      const { data: sessionData } = await supabase.auth.getSession();
-      const userId = sessionData.session?.user.id;
+      let userId: string | undefined;
+      let sessionError: unknown = null;
+
+      try {
+        const { data: sessionData, error } = await supabase.auth.getSession();
+        userId = sessionData?.session?.user.id;
+        sessionError = error;
+      } catch (err) {
+        sessionError = err;
+      }
+
       if (!userId) {
+        const storedProfile = getCachedCurrentProfile();
+        if (
+          isBrowserOffline() ||
+          (sessionError && isNetworkOrOfflineError(sessionError)) ||
+          (hasStoredSupabaseAuthSession() && Boolean(storedProfile) && Boolean(sessionError))
+        ) {
+          return storedProfile;
+        }
+        // Если на устройстве есть токен сессии, но getSession() не вернул userId без ошибки —
+        // только при реально отсутствующем токене очищаем профиль (выход выполнен явно).
+        if (hasStoredSupabaseAuthSession() && storedProfile) {
+          return storedProfile;
+        }
         setCachedCurrentProfile(null);
         return null;
       }
 
-      if (!forceRefresh && memoryCachedProfile && memoryCachedProfile.id === userId && Date.now() - memoryProfileFetchedAt < 180_000) {
+      if (
+        !forceRefresh &&
+        memoryCachedProfile &&
+        memoryCachedProfile.id === userId &&
+        memoryProfileFetchedAt > 0 &&
+        Date.now() - memoryProfileFetchedAt < 180_000
+      ) {
         return memoryCachedProfile;
       }
 
@@ -333,18 +425,39 @@ export async function getCurrentProfile(forceRefresh = false): Promise<Profile |
         .select(PROFILE_SELECT_WITHOUT_OTK)
         .eq('id', userId)
         .maybeSingle();
-      if (error) throw error;
+
+      if (error) {
+        const fallback = getCachedCurrentProfile();
+        if (fallback && (fallback.id === userId || isNetworkOrOfflineError(error))) {
+          return fallback;
+        }
+        throw error;
+      }
 
       const profile = data ? hydrateProfileRowEnvelopes(data) : null;
       setCachedCurrentProfile(profile);
 
       // Обновляем last_seen не чаще чем раз в 10 минут, чтобы экономить квоты Supabase
-      if (profile && Date.now() - lastSeenUpdatedAt > 600_000) {
+      if (profile && !isBrowserOffline() && Date.now() - lastSeenUpdatedAt > 600_000) {
         lastSeenUpdatedAt = Date.now();
-        supabase.from('profiles').update({ last_seen: new Date().toISOString() }).eq('id', userId).then(() => {});
+        supabase
+          .from('profiles')
+          .update({ last_seen: new Date().toISOString() })
+          .eq('id', userId)
+          .then(
+            () => {},
+            () => {}
+          );
       }
 
       return profile;
+    } catch (err) {
+      const fallback = getCachedCurrentProfile();
+      if (fallback && isNetworkOrOfflineError(err)) {
+        return fallback;
+      }
+      if (isBrowserOffline()) return fallback;
+      throw err;
     } finally {
       inflightProfilePromise = null;
     }
@@ -355,16 +468,38 @@ export async function getCurrentProfile(forceRefresh = false): Promise<Profile |
 
 /** true, если есть активная сессия (вошёл), независимо от того, создан ли уже profiles-профиль. */
 export async function hasActiveSession(): Promise<boolean> {
-  if (memoryCachedProfile && Date.now() - memoryProfileFetchedAt < 120_000) {
+  const cached = getCachedCurrentProfile();
+  if (isBrowserOffline()) {
+    return Boolean(cached || hasStoredSupabaseAuthSession());
+  }
+  if (memoryCachedProfile && memoryProfileFetchedAt > 0 && Date.now() - memoryProfileFetchedAt < 120_000) {
     return true;
   }
-  const supabase = getSupabaseClient();
-  const { data } = await supabase.auth.getSession();
-  if (!data.session) {
+  try {
+    const supabase = getSupabaseClient();
+    const { data, error } = await supabase.auth.getSession();
+    if (data?.session) {
+      return true;
+    }
+    if (
+      isBrowserOffline() ||
+      (error && isNetworkOrOfflineError(error)) ||
+      (hasStoredSupabaseAuthSession() && Boolean(cached))
+    ) {
+      return Boolean(cached || hasStoredSupabaseAuthSession());
+    }
+    if (!hasStoredSupabaseAuthSession()) {
+      setCachedCurrentProfile(null);
+      return false;
+    }
+    return Boolean(cached);
+  } catch (err) {
+    if (isNetworkOrOfflineError(err) || hasStoredSupabaseAuthSession() || cached) {
+      return Boolean(cached || hasStoredSupabaseAuthSession());
+    }
     setCachedCurrentProfile(null);
     return false;
   }
-  return true;
 }
 
 export interface CompleteOAuthProfileParams {

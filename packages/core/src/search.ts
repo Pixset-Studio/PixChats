@@ -1,4 +1,6 @@
 import { getSupabaseClient } from './supabaseClient';
+import { PROFILE_SELECT_WITHOUT_OTK, hydrateProfileRowEnvelopes } from './auth';
+import { CHAT_SELECT_FIELDS } from './chats';
 import type { Profile, Chat } from './types';
 
 export interface SearchResultUser {
@@ -26,14 +28,14 @@ export async function globalSearch(query: string, myUserId: string): Promise<Sea
 
   const userQuery = supabase
     .from('profiles')
-    .select('*')
+    .select(PROFILE_SELECT_WITHOUT_OTK)
     .ilike(byUsername ? 'username' : 'display_name', `%${term}%`)
     .neq('id', myUserId)
     .limit(15);
 
   const chatQuery = supabase
     .from('chats')
-    .select('*')
+    .select(CHAT_SELECT_FIELDS)
     .eq('visibility', 'public')
     .ilike(byUsername ? 'username' : 'title', `%${term}%`)
     .limit(15);
@@ -46,7 +48,7 @@ export async function globalSearch(query: string, myUserId: string): Promise<Sea
   if (chatError) throw chatError;
 
   return [
-    ...(users ?? []).map((p): SearchResultUser => ({ kind: 'user', profile: p as Profile })),
+    ...(users ?? []).map((p): SearchResultUser => ({ kind: 'user', profile: hydrateProfileRowEnvelopes(p) })),
     ...(chats ?? []).map((c): SearchResultChat => ({ kind: 'chat', chat: c as Chat })),
   ];
 }

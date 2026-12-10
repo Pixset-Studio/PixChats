@@ -109,6 +109,7 @@ export interface ProfileUserEnvelopeV1 {
   closeFriendsIds?: string[];
   stories?: any[];
   appeals?: AppealItem[];
+  readWatermarks?: Record<string, string>;
   updatedAt?: string;
 }
 
@@ -146,6 +147,19 @@ export function parseProfileUserEnvelope(raw?: string | null): ProfileUserEnvelo
 
 export function serializeProfileUserEnvelope(env: ProfileUserEnvelopeV1): string {
   return `${USER_ENVELOPE_PREFIX}${JSON.stringify({ ...env, updatedAt: new Date().toISOString() })}`;
+}
+
+export function extractReadWatermarks(profile?: Profile | null): Record<string, string> {
+  if (!profile) return {};
+  const env = parseProfileUserEnvelope(profile.signed_prekey_signature);
+  if (!env.readWatermarks || typeof env.readWatermarks !== 'object') return {};
+  const out: Record<string, string> = {};
+  for (const [chatId, iso] of Object.entries(env.readWatermarks)) {
+    if (chatId && typeof iso === 'string' && Number.isFinite(new Date(iso).getTime())) {
+      out[chatId] = iso;
+    }
+  }
+  return out;
 }
 
 export async function updateProfileAdminEnvelope(
@@ -461,7 +475,7 @@ export async function listGroupAndChannelChatsForAdmin(query = '', limit = 40): 
   const clean = query.trim().replace(/^@/, '');
   let req = supabase
     .from('chats')
-    .select('*')
+    .select('id, type, visibility, username, title, description, avatar_url, is_verified, created_by, created_at, pinned_message_id, direct_pair_key')
     .in('type', ['group', 'channel']);
 
   if (clean) {

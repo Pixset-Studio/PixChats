@@ -18,6 +18,8 @@ import { DesktopShell } from '../../components/DesktopShell';
 import { isBanned } from '../../lib/ban';
 import { Loading } from '../../components/Loading';
 import { BackIcon, PlusIcon } from '../../components/Icons';
+import { getChatListCache } from '../../lib/chatListCache';
+import { getOfflineChatMeta } from '../../lib/offlineMessagesStore';
 
 function ChatMembersInner() {
   const searchParams = useSearchParams();
@@ -50,41 +52,69 @@ function ChatMembersInner() {
     let channel: any = null;
 
     (async () => {
-      const profile = await getCurrentProfile();
-      if (!profile) {
-        router.push('/login');
-        return;
-      }
-      if (isBanned(profile)) {
-        router.push('/banned');
-        return;
-      }
-      setMe(profile);
+      try {
+        const profile = await getCurrentProfile();
+        if (!profile) {
+          router.push('/login');
+          return;
+        }
+        if (isBanned(profile)) {
+          router.push('/banned');
+          return;
+        }
+        setMe(profile);
 
-      const supabase = getSupabaseClient();
-      const { data: chatRow } = await supabase.from('chats').select('*').eq('id', chatId).maybeSingle();
-      if (!chatRow) {
-        setChatNotFound(true);
-        return;
-      }
-      setChat(chatRow);
+        const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
+        const cachedMeta = getOfflineChatMeta(chatId);
+        const cachedFromList = getChatListCache()?.chats.find((c) => c.id === chatId) ?? null;
 
-      const role = await getMyChatRole(chatId, profile.id);
-      setCanManage(role === 'owner' || role === 'admin');
+        let chatRow: Chat | null = null;
+        if (!offline) {
+          try {
+            const supabase = getSupabaseClient();
+            const { data } = await supabase
+              .from('chats')
+              .select('id, type, visibility, username, title, description, avatar_url, is_verified, created_by, created_at, pinned_message_id, direct_pair_key')
+              .eq('id', chatId)
+              .maybeSingle();
+            chatRow = (data as Chat | null) ?? null;
+          } catch {}
+        }
 
-      if (chatRow) await reload(profile, chatRow);
+        if (!chatRow) {
+          chatRow = cachedMeta?.chat ?? cachedFromList ?? null;
+        }
+        if (!chatRow) {
+          setChatNotFound(true);
+          return;
+        }
+        setChat(chatRow);
 
-      // Realtime subscription: обновление участников в реальном времени
-      channel = supabase
-        .channel(`chat-members-${chatId}`)
-        .on(
-          'postgres_changes',
-          { event: '*', schema: 'public', table: 'chat_members', filter: `chat_id=eq.${chatId}` },
-          () => {
-            if (chatRow) reload(profile, chatRow);
-          }
-        )
-        .subscribe();
+        if (offline) {
+          const cachedSenders = cachedMeta?.senderProfiles ? Object.values(cachedMeta.senderProfiles) : [];
+          setMembers([profile, ...cachedSenders.filter((p) => p.id !== profile.id)]);
+          return;
+        }
+
+        try {
+          const role = await getMyChatRole(chatId, profile.id);
+          setCanManage(role === 'owner' || role === 'admin');
+          if (chatRow) await reload(profile, chatRow);
+
+          const supabase = getSupabaseClient();
+          // Realtime subscription: обновление участников в реальном времени
+          channel = supabase
+            .channel(`chat-members-${chatId}`)
+            .on(
+              'postgres_changes',
+              { event: '*', schema: 'public', table: 'chat_members', filter: `chat_id=eq.${chatId}` },
+              () => {
+                if (chatRow) void reload(profile, chatRow);
+              }
+            )
+            .subscribe();
+        } catch {}
+      } catch {}
     })();
 
     return () => {

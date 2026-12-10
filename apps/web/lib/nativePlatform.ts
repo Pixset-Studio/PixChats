@@ -183,13 +183,23 @@ export function ensureServiceWorkerRegistered(): Promise<ServiceWorkerRegistrati
     try {
       const basePath = process.env.NEXT_PUBLIC_BASE_PATH || '';
       const swUrl = `${basePath}/sw.js`;
-      const existing = await navigator.serviceWorker.getRegistration();
-      if (existing) return existing;
-      const reg = await navigator.serviceWorker.register(swUrl, {
-        scope: `${basePath}/`,
-      });
+      let reg = await navigator.serviceWorker.getRegistration();
+      if (!reg) {
+        reg = await navigator.serviceWorker.register(swUrl, {
+          scope: `${basePath}/`,
+        });
+      }
+      if (reg && !reg.active) {
+        const readyReg = await Promise.race([
+          navigator.serviceWorker.ready,
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500)),
+        ]);
+        if (readyReg) reg = readyReg;
+      }
+      if (!reg) swRegistrationPromise = null;
       return reg;
     } catch {
+      swRegistrationPromise = null;
       try {
         const fallbackReg = await navigator.serviceWorker.getRegistration();
         return fallbackReg || null;
@@ -387,11 +397,19 @@ export async function sendNativeOrWebNotification(options: {
       const tag = `pixchats-msg-${Date.now()}`;
 
       try {
-        const reg =
+        let reg =
           (await ensureServiceWorkerRegistered()) ||
           ('serviceWorker' in navigator ? await navigator.serviceWorker.getRegistration() : null);
 
-        if (reg && typeof reg.showNotification === 'function') {
+        if (reg && !reg.active && 'serviceWorker' in navigator) {
+          const readyReg = await Promise.race([
+            navigator.serviceWorker.ready,
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
+          ]);
+          if (readyReg) reg = readyReg;
+        }
+
+        if (reg && reg.active && typeof reg.showNotification === 'function') {
           await reg.showNotification(title, {
             body,
             icon: iconUrl,
@@ -420,9 +438,12 @@ export async function sendNativeOrWebNotification(options: {
           if (onNavigate) onNavigate(url);
         };
       } catch {
-        // На мобильных браузерах, где new Notification запрещён, отправляем команду в контроллер SW
+        // На мобильных браузерах, где new Notification запрещён, отправляем команду активному Service Worker
         try {
-          navigator.serviceWorker?.controller?.postMessage({
+          const swTarget =
+            navigator.serviceWorker?.controller ||
+            (await navigator.serviceWorker?.getRegistration())?.active;
+          swTarget?.postMessage({
             type: 'PIXCHATS_SHOW_NOTIFICATION',
             title,
             body,

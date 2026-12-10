@@ -103,7 +103,7 @@ async function mapRowAsync(row: any): Promise<Message> {
 /**
  * Безопасная отправка Realtime broadcast без дублирования и закрытия уже подписанных каналов.
  */
-function safeBroadcastOnChannel(chName: string, event: string, payload: any): void {
+export function safeBroadcastOnChannel(chName: string, event: string, payload: any): void {
   try {
     // 1. Проверяем глобальный канал NotificationListener в window
     if (typeof window !== 'undefined' && chName === 'pixchats-messages-global') {
@@ -187,24 +187,32 @@ export async function uploadMessageFile(chatId: string, file: File): Promise<{ u
   }
 }
 
+const muteCheckCache = new Map<string, { mute: any; fetchedAt: number }>();
+
 export async function sendMessage(chatId: string, text: string, options: SendMessageOptions = {}): Promise<Message> {
   const supabase = getSupabaseClient();
   const { data: sessionData } = await supabase.auth.getSession();
   const senderId = sessionData.session?.user.id;
   if (senderId) {
-    const { getUserChatMute } = await import('./admin');
-    const mute = await getUserChatMute(senderId, chatId);
+    const muteKey = `${senderId}:${chatId}`;
+    const cachedMute = muteCheckCache.get(muteKey);
+    let mute = cachedMute && Date.now() - cachedMute.fetchedAt < 60_000 ? cachedMute.mute : undefined;
+    if (mute === undefined) {
+      const { getUserChatMute } = await import('./admin');
+      mute = await getUserChatMute(senderId, chatId);
+      muteCheckCache.set(muteKey, { mute, fetchedAt: Date.now() });
+    }
     if (mute) {
       const untilStr = mute.muted_until
         ? `до ${new Date(mute.muted_until).toLocaleString('ru-RU')}`
         : 'бессрочно';
-      throw new Error(`🔇 Вы замучены в этом чате ${untilStr}. Причина: ${mute.reason || 'Нарушение правил'}`);
+      throw new Error(`Вы замучены в этом чате ${untilStr}. Причина: ${mute.reason || 'Нарушение правил'}`);
     }
   }
 
-  // 0. Кэшированная загрузка метаданных чата и его участников (обновляется раз в 3 минуты)
+  // 0. Кэшированная загрузка метаданных чата и его участников (обновляется раз в 45 сек)
   let chatMeta = chatMetaCache.get(chatId);
-  if (!chatMeta || Date.now() - chatMeta.fetchedAt > 180_000) {
+  if (!chatMeta || Date.now() - chatMeta.fetchedAt > 45_000) {
     try {
       const [{ data: chatRow }, { data: members }] = await Promise.all([
         supabase.from('chats').select('type, visibility, title, direct_pair_key').eq('id', chatId).maybeSingle(),
@@ -351,7 +359,7 @@ const messagesByChatCache = new Map<string, { messages: Message[]; fetchedAt: nu
 export async function getMessages(chatId: string, limit = 80): Promise<Message[]> {
   const now = Date.now();
   const cached = messagesByChatCache.get(chatId);
-  if (cached && cached.limit >= limit && now - cached.fetchedAt < 45_000) {
+  if (cached && cached.limit >= limit && now - cached.fetchedAt < 60_000) {
     return cached.messages.filter((m) => !m.is_deleted && !isMessageDeletedForMe(m.id));
   }
 
@@ -693,18 +701,6 @@ export function subscribeToMessages(
         cacheUpdate(msg);
         if (onUpdate) {
           onUpdate(msg);
-        }
-      }
-    )
-    .on(
-      'postgres_changes',
-      { event: 'DELETE', schema: 'public', table: 'messages' },
-      (payload: any) => {
-        const deletedId = payload.old?.id;
-        if (deletedId) {
-          const delMsg = { id: deletedId, chat_id: chatId, is_deleted: true, text: '' } as Message;
-          cacheUpdate(delMsg);
-          if (onUpdate) onUpdate(delMsg);
         }
       }
     )

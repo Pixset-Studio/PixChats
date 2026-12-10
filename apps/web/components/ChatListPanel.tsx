@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
@@ -18,6 +18,8 @@ import {
   getOrCreateSavedMessagesChat,
   isSavedMessagesChat,
   getFriends,
+  extractReadWatermarks,
+  CHAT_SELECT_FIELDS,
 } from '@pixchats/core';
 import type { Chat, Profile, Message, SearchResult, MuteState } from '@pixchats/core';
 import { NameWithBadges } from './NameBadges';
@@ -142,7 +144,7 @@ export function ChatListPanel() {
   const [partners, setPartners] = useState<Record<string, Profile>>(cache?.partners ?? {});
   const [unreadCounts, setUnreadCounts] = useState<Record<string, number>>(cache?.unreadCounts ?? {});
   const [muteStates, setMuteStates] = useState<Record<string, MuteState>>(cache?.muteStates ?? {});
-  const [partnerLastRead, setPartnerLastRead] = useState<Record<string, string>>({});
+  const [partnerLastRead, setPartnerLastRead] = useState<Record<string, string>>(cache?.partnerLastRead ?? {});
   const [folder, setFolder] = useState<FolderFilter>('all');
   const [loading, setLoading] = useState(!cache);
   const [animateList] = useState(!cache);
@@ -268,71 +270,173 @@ export function ChatListPanel() {
   const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
   const [searching, setSearching] = useState(false);
 
+  const myChatIdsRef = useRef<Set<string>>(new Set(chats.map((c) => c.id)));
+  const lastLoadChatsAtRef = useRef<number>(0);
+
   async function loadChats(me: Profile) {
-    const supabase = getSupabaseClient();
-    const { data: memberRows } = await supabase.from('chat_members').select('chat_id').eq('user_id', me.id);
-    const chatIds = (memberRows ?? []).map((r) => r.chat_id);
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setLoading(false);
+      return;
+    }
 
-    if (chatIds.length > 0) {
-      const { data: chatRows } = await supabase.from('chats').select('*').in('id', chatIds);
-      setChats(chatRows ?? []);
-      setPreviews(await getLastMessagesForChats(chatIds));
+    try {
+      const supabase = getSupabaseClient();
+      const { data: memberRows, error: memberError } = await supabase
+        .from('chat_members')
+        .select('chat_id')
+        .eq('user_id', me.id);
+      if (memberError) {
+        return;
+      }
 
-      const directIds = (chatRows ?? []).filter((c) => c.type === 'direct').map((c) => c.id);
-      setPartners(await getDirectChatPartners(directIds, me.id));
+      const chatIds = (memberRows ?? []).map((r) => r.chat_id);
+      myChatIdsRef.current = new Set(chatIds);
+      lastLoadChatsAtRef.current = Date.now();
 
-      setUnreadCounts(await getUnreadCounts(chatIds, me.id));
-      setMuteStates(await getMuteStates(chatIds, me.id));
+      if (chatIds.length > 0) {
+        const { data: chatRows, error: chatsError } = await supabase
+          .from('chats')
+          .select(CHAT_SELECT_FIELDS)
+          .in('id', chatIds);
+        if (chatsError || !chatRows) {
+          return;
+        }
+        setChats(chatRows as Chat[]);
 
-      try {
-        const { data: readRows } = await supabase
-          .from('chat_read_state')
-          .select('chat_id, user_id, last_read_at')
-          .in('chat_id', chatIds)
-          .neq('user_id', me.id);
-        if (readRows && readRows.length > 0) {
-          const map: Record<string, string> = {};
-          for (const r of readRows) {
-            if (r.last_read_at) {
-              if (!map[r.chat_id] || new Date(r.last_read_at).getTime() > new Date(map[r.chat_id]).getTime()) {
-                map[r.chat_id] = r.last_read_at;
+        try {
+          setPreviews(await getLastMessagesForChats(chatIds));
+        } catch {}
+
+        try {
+          const directIds = chatRows.filter((c) => c.type === 'direct').map((c) => c.id);
+          const loadedPartners = await getDirectChatPartners(directIds, me.id);
+          setPartners(loadedPartners);
+
+          const mergedReadMap: Record<string, string> = {};
+          for (const [cid, partnerProf] of Object.entries(loadedPartners)) {
+            const wms = extractReadWatermarks(partnerProf);
+            const wmIso = wms[cid];
+            if (wmIso) {
+              const prevMs = mergedReadMap[cid] ? new Date(mergedReadMap[cid]).getTime() : 0;
+              if (new Date(wmIso).getTime() > prevMs) {
+                mergedReadMap[cid] = wmIso;
               }
             }
           }
-          setPartnerLastRead(map);
-        }
-      } catch {}
-    } else {
-      setChats([]);
-      setPreviews({});
-      setPartners({});
-      setUnreadCounts({});
-      setMuteStates({});
-    }
-    setLoading(false);
-  }
 
-  useEffect(() => {
-    (async () => {
-      const me = await getCurrentProfile();
-      if (!me) return;
-      const existingCache = getChatListCache();
-      if (existingCache && existingCache.profile.id !== me.id) {
-        clearChatListCache();
+          try {
+            const { data: readRows } = await supabase
+              .from('chat_read_state')
+              .select('chat_id, user_id, last_read_at')
+              .in('chat_id', chatIds)
+              .neq('user_id', me.id);
+            if (readRows && readRows.length > 0) {
+              for (const r of readRows) {
+                if (r.last_read_at) {
+                  const prevMs = mergedReadMap[r.chat_id] ? new Date(mergedReadMap[r.chat_id]).getTime() : 0;
+                  if (new Date(r.last_read_at).getTime() > prevMs) {
+                    mergedReadMap[r.chat_id] = r.last_read_at;
+                  }
+                }
+              }
+            }
+          } catch {}
+
+          if (Object.keys(mergedReadMap).length > 0) {
+            setPartnerLastRead((prev) => {
+              const next = { ...prev };
+              for (const [cid, iso] of Object.entries(mergedReadMap)) {
+                const prevMs = next[cid] ? new Date(next[cid]).getTime() : 0;
+                if (new Date(iso).getTime() > prevMs) {
+                  next[cid] = iso;
+                }
+              }
+              return next;
+            });
+          }
+        } catch {}
+
+        try {
+          setUnreadCounts(await getUnreadCounts(chatIds, me.id));
+        } catch {}
+
+        try {
+          setMuteStates(await getMuteStates(chatIds, me.id));
+        } catch {}
+
+        try {
+          const myFriends = await getFriends(me.id);
+          setFriendIdsSet(new Set(myFriends.map((f) => f.friend_profile?.id).filter(Boolean)));
+        } catch {}
+      } else {
         setChats([]);
         setPreviews({});
         setPartners({});
         setUnreadCounts({});
         setMuteStates({});
-        setLoading(true);
-      } else if (existingCache && existingCache.profile.id === me.id && isChatListCacheFresh(90_000)) {
-        setProfile(me);
-        setLoading(false);
-        return;
+        setPartnerLastRead({});
       }
-      setProfile(me);
-      await loadChats(me);
-    })();
+    } catch {
+      // В офлайн-режиме сохраняем уже закэшированный список чатов без сброса
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    let active = true;
+    let currentMe: Profile | null = null;
+
+    const refresh = async () => {
+      try {
+        const me =
+          (await getCurrentProfile()) ?? getCachedCurrentProfile() ?? getChatListCache()?.profile ?? null;
+        if (!active) return;
+        if (!me) {
+          setLoading(false);
+          return;
+        }
+        currentMe = me;
+        const existingCache = getChatListCache();
+        if (existingCache && existingCache.profile.id !== me.id) {
+          clearChatListCache();
+          setChats([]);
+          setPreviews({});
+          setPartners({});
+          setUnreadCounts({});
+          setMuteStates({});
+          setLoading(true);
+        } else if (
+          existingCache &&
+          existingCache.profile.id === me.id &&
+          (isChatListCacheFresh(90_000) || (typeof navigator !== 'undefined' && navigator.onLine === false))
+        ) {
+          setProfile(me);
+          setLoading(false);
+          return;
+        }
+        setProfile(me);
+        await loadChats(me);
+      } catch {
+        if (active) setLoading(false);
+      }
+    };
+
+    void refresh();
+
+    const handleOnline = () => {
+      const target = currentMe ?? getCachedCurrentProfile() ?? getChatListCache()?.profile ?? null;
+      if (target) {
+        void loadChats(target);
+      } else {
+        void refresh();
+      }
+    };
+    window.addEventListener('online', handleOnline);
+    return () => {
+      active = false;
+      window.removeEventListener('online', handleOnline);
+    };
   }, []);
 
   useEffect(() => {
@@ -401,11 +505,33 @@ export function ChatListPanel() {
       }
     };
 
+    const scheduleLoadChats = () => {
+      if (Date.now() - lastLoadChatsAtRef.current < 15_000) return;
+      void loadChats(profile);
+    };
+
     const onRealtimeMessage = (e: Event) => {
       const detail = (e as CustomEvent<{ row?: any }>).detail;
       if (detail?.row) {
         void processNewMessage(detail.row);
       }
+    };
+    const onRealtimeMessageUpdate = async (e: Event) => {
+      const row = (e as CustomEvent<{ row?: any }>).detail?.row;
+      if (!row?.chat_id || !myChatIdsRef.current.has(row.chat_id)) return;
+      const updatedPreviews = await getLastMessagesForChats([row.chat_id]);
+      setPreviews((prev) => {
+        const next = { ...prev };
+        if (updatedPreviews[row.chat_id]) {
+          next[row.chat_id] = updatedPreviews[row.chat_id];
+        } else {
+          delete next[row.chat_id];
+        }
+        return next;
+      });
+    };
+    const onRealtimeMembership = () => {
+      scheduleLoadChats();
     };
     const onMessageSent = (e: Event) => {
       const detail = (e as CustomEvent<{ chatId?: string; message?: any }>).detail;
@@ -414,31 +540,9 @@ export function ChatListPanel() {
       }
     };
     window.addEventListener('pixchats:realtime_message', onRealtimeMessage);
+    window.addEventListener('pixchats:realtime_message_update', onRealtimeMessageUpdate);
+    window.addEventListener('pixchats:realtime_chat_membership', onRealtimeMembership);
     window.addEventListener('pixchats:message_sent', onMessageSent);
-
-    const messagesChannel = supabase
-      .channel('chat-list-messages')
-      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages' }, async (payload: any) => {
-        void processNewMessage(payload.new);
-      })
-      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'messages' }, async (payload: any) => {
-        const row = payload.new;
-        if (!row?.chat_id) return;
-        const updatedPreviews = await getLastMessagesForChats([row.chat_id]);
-        setPreviews((prev) => {
-          const next = { ...prev };
-          if (updatedPreviews[row.chat_id]) {
-            next[row.chat_id] = updatedPreviews[row.chat_id];
-          } else {
-            delete next[row.chat_id];
-          }
-          return next;
-        });
-      })
-      .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'messages' }, async () => {
-        loadChats(profile);
-      })
-      .subscribe();
 
     const onLocalMessageDeleted = async (e: Event) => {
       const detail = (e as CustomEvent<{ messageId?: string; chatId?: string }>).detail;
@@ -454,10 +558,24 @@ export function ChatListPanel() {
           return next;
         });
       } else {
-        loadChats(profile);
+        scheduleLoadChats();
       }
     };
     window.addEventListener('pixchats:message_deleted', onLocalMessageDeleted);
+
+    const onRealtimeReadReceipt = (e: Event) => {
+      const detail = (e as CustomEvent<{ chatId?: string; userId?: string; readAt?: string }>).detail;
+      if (!detail?.chatId || !detail.userId || detail.userId === profile.id || !detail.readAt) return;
+      const incomingMs = new Date(detail.readAt).getTime();
+      if (!Number.isFinite(incomingMs)) return;
+      setPartnerLastRead((prev) => {
+        const prevIso = prev[detail.chatId!];
+        const prevMs = prevIso ? new Date(prevIso).getTime() : 0;
+        if (incomingMs <= prevMs) return prev;
+        return { ...prev, [detail.chatId!]: detail.readAt! };
+      });
+    };
+    window.addEventListener('pixchats:realtime_read_receipt', onRealtimeReadReceipt);
 
     const readStateChannel = supabase
       .channel('chat-list-read-state')
@@ -467,25 +585,19 @@ export function ChatListPanel() {
         async (payload: any) => {
           const row = payload.new || payload.old;
           const chatId = row?.chat_id;
-          if (!chatId) return;
+          if (!chatId || (myChatIdsRef.current.size > 0 && !myChatIdsRef.current.has(chatId))) return;
           if (row?.user_id && row.user_id !== profile.id && row.last_read_at) {
-            setPartnerLastRead((prev) => ({ ...prev, [chatId]: row.last_read_at }));
+            const incomingMs = new Date(row.last_read_at).getTime();
+            setPartnerLastRead((prev) => {
+              const prevMs = prev[chatId] ? new Date(prev[chatId]).getTime() : 0;
+              if (incomingMs <= prevMs) return prev;
+              return { ...prev, [chatId]: row.last_read_at };
+            });
             return;
           }
           if (row?.user_id === profile.id) {
             setUnreadCounts((prev) => (prev[chatId] ? { ...prev, [chatId]: 0 } : prev));
           }
-        }
-      )
-      .subscribe();
-
-    const membersChannel = supabase
-      .channel('chat-list-members')
-      .on(
-        'postgres_changes',
-        { event: 'INSERT', schema: 'public', table: 'chat_members', filter: `user_id=eq.${profile.id}` },
-        () => {
-          loadChats(profile);
         }
       )
       .subscribe();
@@ -514,20 +626,21 @@ export function ChatListPanel() {
 
     return () => {
       window.removeEventListener('pixchats:realtime_message', onRealtimeMessage);
+      window.removeEventListener('pixchats:realtime_message_update', onRealtimeMessageUpdate);
+      window.removeEventListener('pixchats:realtime_chat_membership', onRealtimeMembership);
       window.removeEventListener('pixchats:message_sent', onMessageSent);
       window.removeEventListener('pixchats:message_deleted', onLocalMessageDeleted);
-      supabase.removeChannel(messagesChannel);
+      window.removeEventListener('pixchats:realtime_read_receipt', onRealtimeReadReceipt);
       supabase.removeChannel(readStateChannel);
-      supabase.removeChannel(membersChannel);
       supabase.removeChannel(typingGlobalChannel);
     };
   }, [profile]);
 
   useEffect(() => {
     if (profile && !loading) {
-      setChatListCache({ profile, chats, previews, partners, unreadCounts, muteStates });
+      setChatListCache({ profile, chats, previews, partners, unreadCounts, muteStates, partnerLastRead });
     }
-  }, [profile, loading, chats, previews, partners, unreadCounts, muteStates]);
+  }, [profile, loading, chats, previews, partners, unreadCounts, muteStates, partnerLastRead]);
 
   useEffect(() => {
     if (!profile) return;
@@ -712,7 +825,7 @@ export function ChatListPanel() {
           />
           <input
             className="input"
-            style={{ width: '100%', paddingLeft: 36, paddingRight: 12 }}
+            style={{ width: '100%', height: 42, paddingLeft: 36, paddingRight: 12 }}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Поиск по чатам, сообщениям или @username…"
@@ -722,9 +835,19 @@ export function ChatListPanel() {
           <button
             type="button"
             className="btn"
-            style={{ width: 'auto', padding: '0 11px', display: 'inline-flex', alignItems: 'center', flexShrink: 0 }}
+            style={{
+              width: 42,
+              height: 42,
+              minWidth: 42,
+              padding: 0,
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              flexShrink: 0,
+            }}
             onClick={() => lockSessionNow()}
             title="Заблокировать экран под PIN-код"
+            aria-label="Заблокировать экран под PIN-код"
           >
             <span>🔒</span>
           </button>
@@ -732,10 +855,22 @@ export function ChatListPanel() {
         <Link
           href="/chats/new/"
           className="btn btn-primary"
-          style={{ width: 'auto', padding: '0 14px', display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}
+          aria-label="Создать чат"
+          title="Создать чат"
+          style={{
+            width: 42,
+            height: 42,
+            minWidth: 42,
+            padding: 0,
+            display: 'inline-flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            flexShrink: 0,
+            color: '#000000',
+            borderRadius: 8,
+          }}
         >
-          <PlusIcon size={16} />
-          <span>Создать</span>
+          <PlusIcon size={20} style={{ color: '#000000', stroke: '#000000' }} />
         </Link>
       </div>
 

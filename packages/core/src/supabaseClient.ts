@@ -1,10 +1,11 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
+import { createGuardedSupabaseFetch } from './quotaGuard';
 
 let client: SupabaseClient | null = null;
 
 /**
  * Единая точка создания Supabase-клиента для всех платформ (web/desktop/mobile).
- * URL и anon-ключ берутся из переменных окружения — см. .env.example.
+ * Встроенный Quota Shield защищает бесплатный тариф Supabase от превышения лимитов.
  */
 export function getSupabaseClient(): SupabaseClient {
   if (client) return client;
@@ -26,8 +27,11 @@ export function getSupabaseClient(): SupabaseClient {
       autoRefreshToken: true,
       detectSessionInUrl: true,
     },
+    global: {
+      fetch: createGuardedSupabaseFetch(),
+    },
     realtime: {
-      params: { eventsPerSecond: 10 },
+      params: { eventsPerSecond: 6 },
     },
   });
 

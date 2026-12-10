@@ -88,6 +88,10 @@ jobs:
         with:
           fetch-depth: 0
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
       - name: Скачать собранный .exe артефакт
         uses: actions/download-artifact@v4
         with:
@@ -119,32 +123,22 @@ jobs:
           git push origin :refs/tags/lastest-version 2>/dev/null || true
           git push origin :refs/tags/latest 2>/dev/null || true
 
-          # 3. Формируем единую детерминированную версию по числу коммитов + список «Что нового»
+          # 3. Формируем единую детерминированную версию и структурированный Changelog из CHANGELOG.md
           COMMIT_COUNT=$(git rev-list --count HEAD)
           VERSION_STR="0.2.${COMMIT_COUNT}"
           TAG_NAME="v${VERSION_STR}"
           RELEASE_TITLE="PixChats v${VERSION_STR}"
           BUILD_TIME=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-          RECENT_COMMITS=$(git log -n 6 --pretty=format:"• %s" 2>/dev/null || echo "• Улучшение стабильности и производительности")
 
-          NOTES=$(cat <<EOF
-          ### ✨ Что нового в PixChats v${VERSION_STR}:
-          ${RECENT_COMMITS}
-          • Быстрый вход по QR-коду с телефона без ввода пароля и управление активными сессиями («Устройства»)
-          • Истории (Stories) на 24 часа над списком чатов и глобальный мини-плеер для голосовых и аудиофайлов
-          • Кнопка «Скачать» в веб-версии с выбором платформы (Windows .exe / Android .apk) и автообновление поверх текущей версии
-
-          ---
-          📦 **Техническая информация сборки:**
-          - Версия: v${VERSION_STR}
-          - Commit: ${SHA}
-          - Build-Time: ${BUILD_TIME}
-          EOF
-          )
+          node scripts/release-notes.js \
+            --version "${VERSION_STR}" \
+            --sha "${SHA}" \
+            --build-time "${BUILD_TIME}" \
+            --out release-notes.md
 
           gh release create "$TAG_NAME" release-assets/* \
             --repo "$REPO" \
             --target "$SHA" \
             --title "$RELEASE_TITLE" \
-            --notes "$NOTES" \
+            --notes-file release-notes.md \
             --latest

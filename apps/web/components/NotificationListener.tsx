@@ -2,13 +2,20 @@
 
 import { useEffect, useState, useRef } from 'react';
 import { useRouter } from 'next/navigation';
-import { getCurrentProfile, getSupabaseClient, getMuteStates, decryptMessageE2EE, getFriends, sendMessage } from '@pixchats/core';
+import { getCurrentProfile, getSupabaseClient, getMuteStates, decryptMessageE2EE, getFriends, sendMessage, getQuotaGuardSnapshot } from '@pixchats/core';
 import type { Profile } from '@pixchats/core';
 import { getNotificationPrefs } from '../lib/notificationPrefs';
 import {
   ensureNotificationPermissionEverywhere,
+  ensureServiceWorkerRegistered,
   sendNativeOrWebNotification,
 } from '../lib/nativePlatform';
+import { clearChatListCache } from '../lib/chatListCache';
+import {
+  getOfflineQueue,
+  removeOfflineQueuedMessage,
+  removeOfflineMessageById,
+} from '../lib/offlineMessagesStore';
 import { startDeviceSessionMonitor } from '../lib/deviceSessions';
 import {
   getExtendedProfile,
@@ -163,6 +170,7 @@ function playChime() {
 export function NotificationListener() {
   const router = useRouter();
   const [toasts, setToasts] = useState<InAppToast[]>([]);
+  const [activeUserId, setActiveUserId] = useState<string | null>(null);
   const meRef = useRef<Profile | null>(null);
 
   function pushAlert(title: string, body: string, url?: string, badge?: string, forceSilent = false) {
@@ -200,9 +208,10 @@ export function NotificationListener() {
     row: any,
     senderProfile?: any,
     hintChatType?: string,
-    hintChatTitle?: string | null
+    hintChatTitle?: string | null,
+    isKnownRecipient = false
   ) {
-    if (!row || !row.id || !meRef.current) return;
+    if (!row || !row.id || row.is_deleted || !meRef.current) return;
     if (row.sender_id === meRef.current.id) return;
     if (handledMessageIdsRef.current.has(row.id)) return;
     handledMessageIdsRef.current.add(row.id);
@@ -213,6 +222,10 @@ export function NotificationListener() {
 
     if (row.sent_at && row.sent_at > lastCheckedIsoRef.current) {
       lastCheckedIsoRef.current = row.sent_at;
+    }
+
+    if (isKnownRecipient && row.chat_id) {
+      myMembershipSetRef.current.add(row.chat_id);
     }
 
     if (senderProfile?.display_name && row.sender_id) {
@@ -245,8 +258,9 @@ export function NotificationListener() {
     const prefs = getNotificationPrefs();
     if (!prefs.enabled) return;
 
-    // Если мы точно знаем список наших чатов и этот чат не наш — проверяем членство в кэше/БД
+    // Если мы точно знаем список наших чатов и этот чат ещё не в кэше — проверяем членство в БД
     if (
+      !isKnownRecipient &&
       myMembershipSetRef.current.size > 0 &&
       !myMembershipSetRef.current.has(row.chat_id) &&
       !hintChatType
@@ -273,11 +287,12 @@ export function NotificationListener() {
       // ignore
     }
 
-    // Проверяем, открыт ли именно этот чат прямо сейчас в активном видимом окне
+    // Проверяем, открыт ли именно этот чат прямо сейчас в активном сфокусированном окне (с поддержкой basePath)
     const isActivelyViewingThisChat =
       typeof document !== 'undefined' &&
       document.visibilityState === 'visible' &&
-      (window.location.pathname === '/chat' || window.location.pathname === '/chat/') &&
+      (typeof document.hasFocus !== 'function' || document.hasFocus()) &&
+      /\/chat(\/|$)/.test(window.location.pathname) &&
       new URLSearchParams(window.location.search).get('id') === String(row.chat_id);
 
     if (isActivelyViewingThisChat) {
@@ -327,11 +342,24 @@ export function NotificationListener() {
       ? await decryptMessageE2EE(row.chat_id, row.ciphertext)
       : row.text || '';
     const isSilentMsg = rawDecrypted.startsWith('__SILENT__:');
-    const decrypted = isSilentMsg ? rawDecrypted.slice('__SILENT__:'.length) : rawDecrypted;
-    const text =
-      row.message_type !== 'text' && MEDIA_LABELS[row.message_type]
-        ? MEDIA_LABELS[row.message_type]
-        : decrypted;
+    let cleanBody = isSilentMsg ? rawDecrypted.slice('__SILENT__:'.length) : rawDecrypted;
+    cleanBody = cleanBody
+      .replace(/^\[TTL:\d+\]/, '')
+      .replace(/^\[TOPIC:[^\]]+\]/, '')
+      .trim();
+
+    let text: string;
+    if (row.caption?.startsWith('__VIDEONOTE__') || cleanBody.startsWith('__VIDEONOTE__')) {
+      text = 'Видеосообщение (кружочек)';
+    } else if (cleanBody.startsWith('__ALBUM__:')) {
+      text = 'Альбом фотографий';
+    } else if (cleanBody.startsWith('__TABLE__:')) {
+      text = 'Таблица данных';
+    } else if (row.message_type !== 'text' && MEDIA_LABELS[row.message_type]) {
+      text = MEDIA_LABELS[row.message_type];
+    } else {
+      text = cleanBody || 'Новое сообщение';
+    }
 
     const me = meRef.current;
     const isMention = Boolean(me?.username && text.includes(`@${me.username}`));
@@ -348,21 +376,21 @@ export function NotificationListener() {
     }
 
     const title = isMention
-      ? `📣 ${sender?.display_name ?? 'Кто-то'} упомянул вас`
+      ? `${sender?.display_name ?? 'Кто-то'} упомянул вас`
       : isDirect
-        ? `${isSilentMsg ? '🔇 ' : ''}${sender?.display_name ?? 'Новое сообщение'}`
+        ? `${sender?.display_name ?? 'Новое сообщение'}`
         : `${chatRow?.title ?? 'Группа'}: ${sender?.display_name ?? 'Сообщение'}`;
 
     pushAlert(title, text, `/chat/?id=${row.chat_id}`, isSilentMsg ? '🔇' : '💬', isSilentMsg);
   }
 
+  // Глобальная регистрация SW, нативной навигации и реактивного отслеживания auth-сессии
   useEffect(() => {
     if (typeof window === 'undefined') return;
 
-    // Автоматически запрашиваем разрешение на уведомления и регистрируем Service Worker везде (Android APK, Windows EXE, Web)
+    void ensureServiceWorkerRegistered();
     ensureNotificationPermissionEverywhere();
 
-    // Подписка на переход по клику на нативное уведомление в Windows (.exe)
     let unsubscribeDesktopNav: (() => void) | void | undefined;
     if (window.pixchatsDesktop?.onNavigate) {
       unsubscribeDesktopNav = window.pixchatsDesktop.onNavigate((targetUrl: string) => {
@@ -370,7 +398,6 @@ export function NotificationListener() {
       });
     }
 
-    // Подписка на переход по клику на нативное уведомление в Android (.apk) или Service Worker
     const onAndroidNavigate = (e: Event) => {
       const custom = e as CustomEvent<{ url?: string }>;
       if (custom.detail?.url) {
@@ -379,6 +406,67 @@ export function NotificationListener() {
     };
     window.addEventListener('pixchats:native_navigate', onAndroidNavigate);
 
+    const syncAuthUser = async (forceRefresh = false) => {
+      try {
+        const prof = await getCurrentProfile(forceRefresh);
+        if (prof) {
+          meRef.current = prof;
+          setActiveUserId((prev) => (prev === prof.id ? prev : prof.id));
+        } else if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+          meRef.current = null;
+          setActiveUserId(null);
+        }
+      } catch {}
+    };
+
+    void syncAuthUser(false);
+
+    const supabase = getSupabaseClient();
+    const { data: authSub } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === 'SIGNED_OUT') {
+        meRef.current = null;
+        setActiveUserId(null);
+        myMembershipSetRef.current.clear();
+        clearChatListCache();
+        return;
+      }
+      if (!session?.user?.id) {
+        // При офлайн-запуске INITIAL_SESSION может прийти без session — сохраняем активную офлайн-сессию
+        return;
+      }
+      void syncAuthUser(true);
+    });
+
+    const onProfileUpdated = (e: Event) => {
+      const prof = (e as CustomEvent<Profile | null>).detail;
+      if (prof?.id) {
+        meRef.current = prof;
+        setActiveUserId((prev) => (prev === prof.id ? prev : prof.id));
+      } else if (prof === null) {
+        meRef.current = null;
+        setActiveUserId(null);
+      }
+    };
+    const onGlobalOnline = () => {
+      void syncAuthUser(false);
+    };
+    window.addEventListener('pixchats:profile_updated', onProfileUpdated);
+    window.addEventListener('online', onGlobalOnline);
+
+    return () => {
+      if (unsubscribeDesktopNav) unsubscribeDesktopNav();
+      window.removeEventListener('pixchats:native_navigate', onAndroidNavigate);
+      window.removeEventListener('pixchats:profile_updated', onProfileUpdated);
+      window.removeEventListener('online', onGlobalOnline);
+      authSub?.subscription?.unsubscribe();
+    };
+  }, [router]);
+
+  // Основные Realtime-каналы и фоновая проверка пропущенных сообщений — запускаются автоматически сразу после входа в аккаунт
+  useEffect(() => {
+    if (typeof window === 'undefined' || !activeUserId) return;
+
+    let cancelled = false;
     let channel: ReturnType<ReturnType<typeof getSupabaseClient>['channel']> | null = null;
     let globalMsgChannel: ReturnType<ReturnType<typeof getSupabaseClient>['channel']> | null = null;
     let personalChannel: ReturnType<ReturnType<typeof getSupabaseClient>['channel']> | null = null;
@@ -387,9 +475,19 @@ export function NotificationListener() {
     let wakeupInterval: ReturnType<typeof setInterval> | null = null;
     let checkingMissed = false;
 
+    const dispatchReadReceipt = (payload: any) => {
+      if (!payload?.chatId || !payload?.userId || !payload?.readAt) return;
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('pixchats:realtime_read_receipt', { detail: payload }));
+      }
+    };
+
     const checkMissedMessages = async () => {
       const me = meRef.current;
-      if (!me || checkingMissed) return;
+      if (!me || checkingMissed || cancelled) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (getQuotaGuardSnapshot().ecoMode) return;
       const chatIds = Array.from(myMembershipSetRef.current);
       if (chatIds.length === 0) return;
 
@@ -406,12 +504,12 @@ export function NotificationListener() {
           .neq('sender_id', me.id)
           .eq('is_deleted', false)
           .order('sent_at', { ascending: true })
-          .limit(10);
+          .limit(15);
 
         lastCheckedIsoRef.current = nowIso;
         if (missedRows && missedRows.length > 0) {
           for (const row of missedRows) {
-            await handleIncomingMessage(row);
+            await handleIncomingMessage(row, undefined, undefined, undefined, true);
           }
         }
       } catch {
@@ -421,22 +519,56 @@ export function NotificationListener() {
       }
     };
 
+    let flushingOfflineQueue = false;
+    const flushOfflineOutgoingQueue = async () => {
+      if (flushingOfflineQueue || cancelled) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      const queue = getOfflineQueue();
+      if (queue.length === 0) return;
+
+      flushingOfflineQueue = true;
+      try {
+        for (const item of queue) {
+          if (cancelled || (typeof navigator !== 'undefined' && navigator.onLine === false)) break;
+          try {
+            const sent = await sendMessage(item.chatId, item.text, { replyToId: item.replyToId });
+            removeOfflineQueuedMessage(item.id);
+            removeOfflineMessageById(item.chatId, item.id);
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(
+                new CustomEvent('pixchats:offline_message_synced', {
+                  detail: { chatId: item.chatId, tempId: item.id, sent },
+                })
+              );
+            }
+          } catch {
+            break;
+          }
+        }
+      } finally {
+        flushingOfflineQueue = false;
+      }
+    };
+
     const onVisibilityOrWakeup = () => {
       if (document.visibilityState === 'visible') {
         void checkMissedMessages();
+        void flushOfflineOutgoingQueue();
       }
     };
     const onOnline = () => {
       void checkMissedMessages();
+      void flushOfflineOutgoingQueue();
     };
 
     window.addEventListener('visibilitychange', onVisibilityOrWakeup);
     window.addEventListener('focus', onVisibilityOrWakeup);
     window.addEventListener('online', onOnline);
+    void flushOfflineOutgoingQueue();
 
     (async () => {
-      const me = await getCurrentProfile();
-      if (!me) return;
+      const me = (await getCurrentProfile()) || meRef.current;
+      if (!me || me.id !== activeUserId || cancelled) return;
       meRef.current = me;
 
       stopDeviceMonitor = startDeviceSessionMonitor(me.id, () => {
@@ -451,6 +583,7 @@ export function NotificationListener() {
           .from('chat_members')
           .select('chat_id')
           .eq('user_id', me.id);
+        if (cancelled) return;
         const ids = (memberRows ?? []).map((r: any) => r.chat_id);
         myMembershipSetRef.current = new Set(ids);
         if (ids.length > 0) {
@@ -465,6 +598,7 @@ export function NotificationListener() {
       } catch {
         // ignore
       }
+      if (cancelled) return;
 
       // 1. Личный канал уведомлений пользователя (доходит мгновенно на телефоны и ПК)
       personalChannel = supabase
@@ -474,13 +608,20 @@ export function NotificationListener() {
           const msg = payload?.message || payload;
           const sender = payload?.sender;
           if (msg) {
-            void handleIncomingMessage(msg, sender, payload?.chatType, payload?.chatTitle);
+            void handleIncomingMessage(msg, sender, payload?.chatType, payload?.chatTitle, true);
           }
+        })
+        .on('broadcast', { event: 'read-receipt' }, (data: any) => {
+          dispatchReadReceipt(data?.payload);
         })
         .on('broadcast', { event: 'profile-envelope-updated' }, () => {
           void getCurrentProfile(true);
         })
-        .subscribe();
+        .subscribe((status: string) => {
+          if (status === 'SUBSCRIBED') {
+            void checkMissedMessages();
+          }
+        });
 
       // 2. Единый глобальный канал сообщений (переиспользуется sendMessage и ChatListPanel без коллизий!)
       globalMsgChannel = supabase
@@ -489,16 +630,20 @@ export function NotificationListener() {
           const payload = data?.payload;
           const msg = payload?.message || payload;
           const sender = payload?.sender;
-          const targetIds = payload?.targetUserIds;
+          const targetIds: string[] | undefined = payload?.targetUserIds;
+          const targetedAtMe = Array.isArray(targetIds) && targetIds.includes(me.id);
           if (
             msg &&
             (!targetIds ||
               targetIds.length === 0 ||
-              targetIds.includes(me.id) ||
+              targetedAtMe ||
               myMembershipSetRef.current.has(msg.chat_id))
           ) {
-            void handleIncomingMessage(msg, sender, payload?.chatType, payload?.chatTitle);
+            void handleIncomingMessage(msg, sender, payload?.chatType, payload?.chatTitle, targetedAtMe);
           }
+        })
+        .on('broadcast', { event: 'read-receipt' }, (data: any) => {
+          dispatchReadReceipt(data?.payload);
         })
         .on('broadcast', { event: 'profile-envelope-updated' }, (data: any) => {
           const targetUserId = data?.payload?.userId;
@@ -512,12 +657,24 @@ export function NotificationListener() {
 
       channel = supabase
         .channel('pixchats-omniscient-notifications')
-        // 1. Новые входящие сообщения (Postgres changes)
+        // 1. Новые и обновлённые сообщения (Postgres changes)
         .on(
           'postgres_changes',
           { event: 'INSERT', schema: 'public', table: 'messages' },
           (payload: any) => {
             void handleIncomingMessage(payload.new);
+          }
+        )
+        .on(
+          'postgres_changes',
+          { event: 'UPDATE', schema: 'public', table: 'messages' },
+          (payload: any) => {
+            const row = payload.new;
+            if (!row?.chat_id) return;
+            if (myMembershipSetRef.current.size > 0 && !myMembershipSetRef.current.has(row.chat_id)) return;
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(new CustomEvent('pixchats:realtime_message_update', { detail: { row } }));
+            }
           }
         )
         .on('broadcast', { event: 'new-message' }, (data: any) => {
@@ -544,7 +701,7 @@ export function NotificationListener() {
                 .eq('id', row.requester_id)
                 .maybeSingle();
               pushAlert(
-                '👤 Заявка в друзья',
+                'Заявка в друзья',
                 `${sender?.display_name ?? 'Пользователь'} хочет добавить вас в друзья`,
                 '/friends',
                 '👤'
@@ -569,7 +726,7 @@ export function NotificationListener() {
                 .eq('id', row.addressee_id)
                 .maybeSingle();
               pushAlert(
-                '🤝 Заявка принята',
+                'Заявка принята',
                 `${friend?.display_name ?? 'Пользователь'} принял(а) вашу заявку в друзья`,
                 '/friends',
                 '🤝'
@@ -577,14 +734,21 @@ export function NotificationListener() {
             }
           }
         )
-        // 3. Добавление в группы и каналы
+        // 3. Добавление в группы и каналы (с фильтром на сервере Supabase по user_id)
         .on(
           'postgres_changes',
-          { event: 'INSERT', schema: 'public', table: 'chat_members' },
+          { event: 'INSERT', schema: 'public', table: 'chat_members', filter: `user_id=eq.${me.id}` },
           async (payload: any) => {
             const row = payload.new;
             if (!row || row.user_id !== me.id) return;
             myMembershipSetRef.current.add(row.chat_id);
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(
+                new CustomEvent('pixchats:realtime_chat_membership', {
+                  detail: { chatId: row.chat_id, userId: row.user_id },
+                })
+              );
+            }
 
             const prefs = getNotificationPrefs();
             if (!prefs.enabled || !prefs.chatInvites) return;
@@ -602,7 +766,7 @@ export function NotificationListener() {
             if (chatRow && chatRow.type !== 'direct') {
               const typeLabel = chatRow.type === 'channel' ? 'канал' : 'группу';
               pushAlert(
-                '👥 Добавление в чат',
+                'Добавление в чат',
                 `Вас добавили в ${typeLabel} "${chatRow.title}"`,
                 `/chat/?id=${row.chat_id}`,
                 '👥'
@@ -610,10 +774,10 @@ export function NotificationListener() {
             }
           }
         )
-        // 4. Обновление статуса своего профиля (роль, верификация, бейдж)
+        // 4. Обновление статуса своего профиля (с фильтром id=eq.me.id для экономии Realtime WAL)
         .on(
           'postgres_changes',
-          { event: 'UPDATE', schema: 'public', table: 'profiles' },
+          { event: 'UPDATE', schema: 'public', table: 'profiles', filter: `id=eq.${me.id}` },
           (payload: any) => {
             const row = payload.new;
             if (!row || row.id !== me.id) return;
@@ -626,17 +790,21 @@ export function NotificationListener() {
             if (!prefs.enabled || !prefs.accountEvents) return;
 
             if (row.role !== old.role) {
-              pushAlert('⭐ Новая роль', `Ваша роль изменена на: ${row.role}`, '/profile', '⭐');
+              pushAlert('Новая роль', `Ваша роль изменена на: ${row.role}`, '/profile', '⭐');
             } else if (row.is_verified && !old.is_verified) {
-              pushAlert('✓ Верификация', 'Ваш аккаунт получил официальную галочку верификации!', '/profile', '✓');
+              pushAlert('Верификация', 'Ваш аккаунт получил официальную галочку верификации!', '/profile', '✓');
             } else if (row.is_pixset_employee && !old.is_pixset_employee) {
-              pushAlert('🛡️ Сотрудник Pixset Studio', 'Вам присвоен бейдж сотрудника Pixset Studio!', '/profile', '🛡️');
+              pushAlert('Сотрудник Pixset Studio', 'Вам присвоен бейдж сотрудника Pixset Studio!', '/profile', '🛡️');
             } else if (row.frozen && !old.frozen) {
-              pushAlert('❄️ Заморозка', 'Ваш аккаунт был временно заморожен администратором', '/chats', '❄️');
+              pushAlert('Заморозка', 'Ваш аккаунт был временно заморожен администратором', '/chats', '❄️');
             }
           }
         )
-        .subscribe();
+        .subscribe((status: string) => {
+          if (status === 'SUBSCRIBED' || status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+            void checkMissedMessages();
+          }
+        });
 
       // 0. Канал экстренных уведомлений для модераторов и администраторов
       if (me.role === 'admin' || me.role === 'developer' || me.role === 'moderator') {
@@ -646,7 +814,7 @@ export function NotificationListener() {
             const payload = data?.payload;
             if (payload?.userName && payload?.reason) {
               pushAlert(
-                '🚨 Автозаморозка аккаунта',
+                'Автозаморозка аккаунта',
                 `Пользователь @${payload.userName} был заморожен. Причина: ${payload.reason}`,
                 '/admin',
                 '🚨'
@@ -656,12 +824,12 @@ export function NotificationListener() {
           .subscribe();
       }
 
-      // Проверка дней рождения друзей (1 раз в сутки)
+      // Проверка дней рождения друзей (1 раз в сутки, без лишней нагрузки при повторных перезапусках)
       try {
-        await syncExtendedProfilesFromCloud(false);
         const todayKey = new Date().toISOString().slice(0, 10);
         const notifiedKey = `pixchats:birthday_notified:${me.id}:${todayKey}`;
-        if (!localStorage.getItem(notifiedKey)) {
+        if (!localStorage.getItem(notifiedKey) && !getQuotaGuardSnapshot().ecoMode) {
+          await syncExtendedProfilesFromCloud(false);
           const friendsList = await getFriends(me.id);
           const birthdayFriends = friendsList.filter((f) => {
             const ext = getExtendedProfile(f.friend_profile.id, f.friend_profile.username);
@@ -671,8 +839,8 @@ export function NotificationListener() {
             localStorage.setItem(notifiedKey, '1');
             for (const bf of birthdayFriends) {
               pushAlert(
-                '🎂 День рождения друга!',
-                `Сегодня день рождения у ${bf.friend_profile.display_name} (@${bf.friend_profile.username})! Нажмите, чтобы отправить поздравление 🎉`,
+                'День рождения друга!',
+                `Сегодня день рождения у ${bf.friend_profile.display_name} (@${bf.friend_profile.username})! Нажмите, чтобы отправить поздравление`,
                 `/user/?id=${bf.friend_profile.id}`,
                 '🎂'
               );
@@ -681,40 +849,43 @@ export function NotificationListener() {
         }
       } catch {}
 
-      // Автоотправка отложенных сообщений (локальная проверка каждые 15с без запросов к БД) + редкая подстраховка пропущенных сообщений (раз в 3 мин при видимой вкладке)
+      // Автоотправка отложенных сообщений и офлайн-очереди (локально раз в 15с) + страховка пропущенных сообщений раз в 5 мин
       let tickCounter = 0;
       wakeupInterval = setInterval(() => {
         tickCounter++;
-        if (tickCounter % 12 === 0 && typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        if (tickCounter % 20 === 0 && typeof document !== 'undefined' && document.visibilityState === 'visible') {
           void checkMissedMessages();
         }
-        const due = popDueScheduledMessages();
-        if (due.length > 0) {
-          for (const item of due) {
-            const payloadText = item.silent ? `__SILENT__:${item.text}` : item.text;
-            void sendMessage(item.chatId, payloadText).catch(() => {});
+        if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+          void flushOfflineOutgoingQueue();
+          const due = popDueScheduledMessages();
+          if (due.length > 0) {
+            for (const item of due) {
+              const payloadText = item.silent ? `__SILENT__:${item.text}` : item.text;
+              void sendMessage(item.chatId, payloadText).catch(() => {});
+            }
           }
         }
       }, 15000);
     })();
 
     return () => {
-      if (unsubscribeDesktopNav) unsubscribeDesktopNav();
+      cancelled = true;
       if (stopDeviceMonitor) stopDeviceMonitor();
       if (wakeupInterval) clearInterval(wakeupInterval);
-      window.removeEventListener('pixchats:native_navigate', onAndroidNavigate);
       window.removeEventListener('visibilitychange', onVisibilityOrWakeup);
       window.removeEventListener('focus', onVisibilityOrWakeup);
       window.removeEventListener('online', onOnline);
       if ((window as any).__pixchatsGlobalMsgChannel === globalMsgChannel) {
         delete (window as any).__pixchatsGlobalMsgChannel;
       }
-      if (channel) getSupabaseClient().removeChannel(channel);
-      if (globalMsgChannel) getSupabaseClient().removeChannel(globalMsgChannel);
-      if (personalChannel) getSupabaseClient().removeChannel(personalChannel);
-      if (adminAlertsChannel) getSupabaseClient().removeChannel(adminAlertsChannel);
+      const sb = getSupabaseClient();
+      if (channel) sb.removeChannel(channel);
+      if (globalMsgChannel) sb.removeChannel(globalMsgChannel);
+      if (personalChannel) sb.removeChannel(personalChannel);
+      if (adminAlertsChannel) sb.removeChannel(adminAlertsChannel);
     };
-  }, [router]);
+  }, [activeUserId, router]);
 
   if (toasts.length === 0) return null;
 

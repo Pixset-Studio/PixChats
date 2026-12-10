@@ -10,6 +10,8 @@ import {
   banIpAddress,
   muteUserInChat,
   computePenaltyExpirationIso,
+  PROFILE_SELECT_WITHOUT_OTK,
+  hydrateProfileRowEnvelopes,
   type Profile,
   type PenaltyDurationUnit,
 } from '@pixchats/core';
@@ -98,14 +100,15 @@ function BanConfigInner() {
       if (targetUserId) {
         const { data: userRow } = await supabase
           .from('profiles')
-          .select('*')
+          .select(PROFILE_SELECT_WITHOUT_OTK)
           .eq('id', targetUserId)
           .maybeSingle();
 
         if (userRow) {
-          setTargetUser(userRow as Profile);
-          if (userRow.last_ip) {
-            setIpAddress(userRow.last_ip);
+          const hydrated = hydrateProfileRowEnvelopes(userRow);
+          setTargetUser(hydrated);
+          if (hydrated.last_ip) {
+            setIpAddress(hydrated.last_ip);
           }
         }
       }

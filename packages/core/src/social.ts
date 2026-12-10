@@ -1,14 +1,15 @@
 import { getSupabaseClient } from './supabaseClient';
+import { PROFILE_SELECT_WITHOUT_OTK, hydrateProfileRowEnvelopes } from './auth';
 import type { Profile, Friendship } from './types';
 
 /** Поиск пользователей по @username — используется и в друзьях, и в других местах. */
 export async function searchUsers(query: string, excludeUserId?: string): Promise<Profile[]> {
   const supabase = getSupabaseClient();
-  let request = supabase.from('profiles').select('*').ilike('username', `%${query}%`).limit(20);
+  let request = supabase.from('profiles').select(PROFILE_SELECT_WITHOUT_OTK).ilike('username', `%${query}%`).limit(20);
   if (excludeUserId) request = request.neq('id', excludeUserId);
   const { data, error } = await request;
   if (error) throw error;
-  return (data ?? []) as Profile[];
+  return (data ?? []).map(hydrateProfileRowEnvelopes);
 }
 
 export async function sendFriendRequest(requesterId: string, addresseeId: string): Promise<void> {
@@ -47,14 +48,14 @@ export async function getFriends(userId: string): Promise<FriendWithProfile[]> {
   const supabase = getSupabaseClient();
   const { data, error } = await supabase
     .from('friendships')
-    .select('*, requester:requester_id(*), addressee:addressee_id(*)')
+    .select(`*, requester:requester_id(${PROFILE_SELECT_WITHOUT_OTK}), addressee:addressee_id(${PROFILE_SELECT_WITHOUT_OTK})`)
     .eq('status', 'accepted')
     .or(`requester_id.eq.${userId},addressee_id.eq.${userId}`);
   if (error) throw error;
 
   return (data ?? []).map((row: any) => ({
     ...row,
-    friend_profile: row.requester_id === userId ? row.addressee : row.requester,
+    friend_profile: hydrateProfileRowEnvelopes(row.requester_id === userId ? row.addressee : row.requester),
   }));
 }
 
@@ -63,11 +64,11 @@ export async function getIncomingRequests(userId: string): Promise<FriendWithPro
   const supabase = getSupabaseClient();
   const { data, error } = await supabase
     .from('friendships')
-    .select('*, requester:requester_id(*)')
+    .select(`*, requester:requester_id(${PROFILE_SELECT_WITHOUT_OTK})`)
     .eq('status', 'pending')
     .eq('addressee_id', userId);
   if (error) throw error;
-  return (data ?? []).map((row: any) => ({ ...row, friend_profile: row.requester }));
+  return (data ?? []).map((row: any) => ({ ...row, friend_profile: hydrateProfileRowEnvelopes(row.requester) }));
 }
 
 /** Исходящие заявки, отправленные текущим пользователем и ещё не принятые. */
@@ -75,11 +76,11 @@ export async function getOutgoingRequests(userId: string): Promise<FriendWithPro
   const supabase = getSupabaseClient();
   const { data, error } = await supabase
     .from('friendships')
-    .select('*, addressee:addressee_id(*)')
+    .select(`*, addressee:addressee_id(${PROFILE_SELECT_WITHOUT_OTK})`)
     .eq('status', 'pending')
     .eq('requester_id', userId);
   if (error) throw error;
-  return (data ?? []).map((row: any) => ({ ...row, friend_profile: row.addressee }));
+  return (data ?? []).map((row: any) => ({ ...row, friend_profile: hydrateProfileRowEnvelopes(row.addressee) }));
 }
 
 let blockedByMeCache: {

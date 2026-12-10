@@ -2,6 +2,9 @@ import { getSupabaseClient } from './supabaseClient';
 import { PROFILE_SELECT_WITHOUT_OTK, hydrateProfileRowEnvelopes } from './auth';
 import type { Chat, ChatType, ChatVisibility, Profile } from './types';
 
+export const CHAT_SELECT_FIELDS =
+  'id, type, visibility, username, title, description, avatar_url, is_verified, created_by, created_at, pinned_message_id, direct_pair_key';
+
 export interface CreateChatParams {
   type: Extract<ChatType, 'group' | 'channel'>;
   visibility: ChatVisibility;
@@ -59,7 +62,11 @@ export async function createDirectChat(otherUserId: string): Promise<Chat> {
 
   // Если чат уже существует — просто возвращаем его, приватность собеседника
   // на продолжение уже начатой переписки не влияет.
-  const { data: existingChat } = await supabase.from('chats').select('*').eq('direct_pair_key', pairKey).maybeSingle();
+  const { data: existingChat } = await supabase
+    .from('chats')
+    .select(CHAT_SELECT_FIELDS)
+    .eq('direct_pair_key', pairKey)
+    .maybeSingle();
   if (existingChat) return existingChat as Chat;
 
   // Приватность проверяем только при создании НОВОЙ переписки.
@@ -95,7 +102,7 @@ export async function createDirectChat(otherUserId: string): Promise<Chat> {
     if ((error as any).code === '23505') {
       const { data: existing, error: fetchError } = await supabase
         .from('chats')
-        .select('*')
+        .select(CHAT_SELECT_FIELDS)
         .eq('direct_pair_key', pairKey)
         .single();
       if (fetchError) throw fetchError;
@@ -117,6 +124,17 @@ const LIGHT_PROFILE_FIELDS = PROFILE_SELECT_WITHOUT_OTK;
 
 const profileByIdCache = new Map<string, { profile: Profile; fetchedAt: number }>();
 const directPartnerIdByChatCache = new Map<string, string>();
+const chatMemberCountCache = new Map<string, { count: number; fetchedAt: number }>();
+const myChatRoleCache = new Map<string, { role: string | null; fetchedAt: number }>();
+const chatMembersCache = new Map<string, { members: Profile[]; fetchedAt: number }>();
+
+function invalidateChatMembershipCaches(chatId: string) {
+  chatMemberCountCache.delete(chatId);
+  chatMembersCache.delete(chatId);
+  for (const key of myChatRoleCache.keys()) {
+    if (key.startsWith(`${chatId}:`)) myChatRoleCache.delete(key);
+  }
+}
 
 /** Для списка direct-чатов: профиль собеседника по каждому chat_id (не свой) с кэшированием в памяти. */
 export async function getDirectChatPartners(chatIds: string[], myUserId: string): Promise<Record<string, Profile>> {
@@ -176,17 +194,28 @@ export async function getDirectChatPartners(chatIds: string[], myUserId: string)
 }
 /** Подсчёт участников/подписчиков чата (доступно только его участникам — того требует RLS). */
 export async function getChatMemberCount(chatId: string): Promise<number> {
+  const cached = chatMemberCountCache.get(chatId);
+  if (cached && Date.now() - cached.fetchedAt < 30_000) {
+    return cached.count;
+  }
   const supabase = getSupabaseClient();
   const { count, error } = await supabase
     .from('chat_members')
-    .select('*', { count: 'exact', head: true })
+    .select('user_id', { count: 'exact', head: true })
     .eq('chat_id', chatId);
   if (error) throw error;
-  return count ?? 0;
+  const val = count ?? 0;
+  chatMemberCountCache.set(chatId, { count: val, fetchedAt: Date.now() });
+  return val;
 }
 
 /** Роль текущего пользователя в конкретном чате (null, если не состоит). */
 export async function getMyChatRole(chatId: string, userId: string): Promise<string | null> {
+  const key = `${chatId}:${userId}`;
+  const cached = myChatRoleCache.get(key);
+  if (cached && Date.now() - cached.fetchedAt < 30_000) {
+    return cached.role;
+  }
   const supabase = getSupabaseClient();
   const { data, error } = await supabase
     .from('chat_members')
@@ -195,7 +224,9 @@ export async function getMyChatRole(chatId: string, userId: string): Promise<str
     .eq('user_id', userId)
     .maybeSingle();
   if (error) throw error;
-  return data?.member_role ?? null;
+  const role = data?.member_role ?? null;
+  myChatRoleCache.set(key, { role, fetchedAt: Date.now() });
+  return role;
 }
 
 export interface UpdateChatInfoParams {
@@ -263,6 +294,7 @@ export async function leaveChat(chatId: string, userId: string): Promise<void> {
   const supabase = getSupabaseClient();
   const { error } = await supabase.from('chat_members').delete().eq('chat_id', chatId).eq('user_id', userId);
   if (error) throw error;
+  invalidateChatMembershipCaches(chatId);
 }
 
 /** Полное удаление группы/канала (только владелец). Сообщения и участники уходят каскадом. */
@@ -303,6 +335,7 @@ export async function addMemberToChat(chatId: string, targetUserId: string, acti
     member_role: chatType === 'channel' ? 'subscriber' : 'member',
   });
   if (error) throw error;
+  invalidateChatMembershipCaches(chatId);
 }
 
 /** Удалить участника/подписчика из чата (владелец/админ). RLS также разрешает self-leave. */
@@ -310,10 +343,15 @@ export async function removeMember(chatId: string, targetUserId: string): Promis
   const supabase = getSupabaseClient();
   const { error } = await supabase.from('chat_members').delete().eq('chat_id', chatId).eq('user_id', targetUserId);
   if (error) throw error;
+  invalidateChatMembershipCaches(chatId);
 }
 
 /** Список участников/подписчиков чата — для отображения списком (кликабельно на профиль). */
 export async function getChatMembers(chatId: string): Promise<Profile[]> {
+  const cachedList = chatMembersCache.get(chatId);
+  if (cachedList && Date.now() - cachedList.fetchedAt < 25_000) {
+    return cachedList.members;
+  }
   const supabase = getSupabaseClient();
   const { data: memberRows, error } = await supabase.from('chat_members').select('user_id').eq('chat_id', chatId);
   if (error) throw error;
@@ -334,7 +372,9 @@ export async function getChatMembers(chatId: string): Promise<Profile[]> {
       profileByIdCache.set(p.id, { profile: p, fetchedAt: now });
     }
   }
-  return ids.map((id) => profileByIdCache.get(id)?.profile).filter(Boolean) as Profile[];
+  const members = ids.map((id) => profileByIdCache.get(id)?.profile).filter(Boolean) as Profile[];
+  chatMembersCache.set(chatId, { members, fetchedAt: Date.now() });
+  return members;
 }
 
 /** Найти id уже существующего личного чата с пользователем, не создавая новый. */
@@ -349,7 +389,7 @@ export async function searchPublicChats(query: string): Promise<Chat[]> {
   const supabase = getSupabaseClient();
   const { data, error } = await supabase
     .from('chats')
-    .select('*')
+    .select(CHAT_SELECT_FIELDS)
     .eq('visibility', 'public')
     .or(`title.ilike.%${query}%,username.ilike.%${query}%`)
     .limit(20);
@@ -370,6 +410,7 @@ export async function joinPublicChat(chat: Chat): Promise<void> {
     member_role: chat.type === 'channel' ? 'subscriber' : 'member',
   });
   if (error) throw error;
+  invalidateChatMembershipCaches(chat.id);
 }
 
 /** Проверяет, является ли чат личным облаком «Избранное» (Сохранённые сообщения). */
@@ -397,7 +438,7 @@ export async function getOrCreateSavedMessagesChat(userId?: string): Promise<Cha
   const pairKey = `${uid}:${uid}`;
   const { data: existing } = await supabase
     .from('chats')
-    .select('*')
+    .select(CHAT_SELECT_FIELDS)
     .eq('direct_pair_key', pairKey)
     .maybeSingle();
 
@@ -414,14 +455,14 @@ export async function getOrCreateSavedMessagesChat(userId?: string): Promise<Cha
       created_by: uid,
       direct_pair_key: pairKey,
     })
-    .select()
+    .select(CHAT_SELECT_FIELDS)
     .single();
 
   if (error) {
     if ((error as any).code === '23505') {
       const { data: retry } = await supabase
         .from('chats')
-        .select('*')
+        .select(CHAT_SELECT_FIELDS)
         .eq('direct_pair_key', pairKey)
         .single();
       if (retry) return retry as Chat;

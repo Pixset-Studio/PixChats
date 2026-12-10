@@ -33,35 +33,54 @@ export default function ChatsPage() {
   useEffect(() => {
     setIsWebBrowser(detectRuntimePlatform() === 'web');
     (async () => {
-      const active = await hasActiveSession();
-      if (!active) {
-        router.push('/login/');
-        return;
-      }
-      const me = await getCurrentProfile();
-      if (!me) {
-        router.push('/complete-profile/');
-        return;
-      }
-      if (isBanned(me)) {
-        router.push('/banned/');
-        return;
-      }
-      setProfile(me);
-      setIsPremium(getUserPremiumStatus(me.id, me.username).active);
-      setLoading(false);
-      void syncPremiumManifestFromCloud(false).then(() => {
+      try {
+        const active = await hasActiveSession();
+        if (!active) {
+          router.push('/login/');
+          return;
+        }
+        const me = (await getCurrentProfile()) ?? getCachedCurrentProfile() ?? getChatListCache()?.profile ?? null;
+        if (!me) {
+          if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+            router.push('/login/');
+            return;
+          }
+          router.push('/complete-profile/');
+          return;
+        }
+        if (isBanned(me)) {
+          router.push('/banned/');
+          return;
+        }
+        setProfile(me);
         setIsPremium(getUserPremiumStatus(me.id, me.username).active);
-      });
-      await ensureKeyBundle(me);
-      if (typeof window !== 'undefined') {
-        const currentSaved = localStorage.getItem('pixchats:theme');
-        if (!currentSaved || currentSaved === 'dark') {
-          const initialTheme = me.theme && me.theme !== 'dark' ? me.theme : 'pixchats';
-          localStorage.setItem('pixchats:theme', initialTheme);
-          document.documentElement.setAttribute('data-theme', initialTheme);
-        } else {
-          document.documentElement.setAttribute('data-theme', currentSaved);
+        setLoading(false);
+        void syncPremiumManifestFromCloud(false)
+          .then(() => {
+            setIsPremium(getUserPremiumStatus(me.id, me.username).active);
+          })
+          .catch(() => {});
+        if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+          try {
+            await ensureKeyBundle(me);
+          } catch {}
+        }
+        if (typeof window !== 'undefined') {
+          const currentSaved = localStorage.getItem('pixchats:theme');
+          if (!currentSaved || currentSaved === 'dark') {
+            const initialTheme = me.theme && me.theme !== 'dark' ? me.theme : 'pixchats';
+            localStorage.setItem('pixchats:theme', initialTheme);
+            document.documentElement.setAttribute('data-theme', initialTheme);
+          } else {
+            document.documentElement.setAttribute('data-theme', currentSaved);
+          }
+        }
+      } catch {
+        const fallback = getCachedCurrentProfile() ?? getChatListCache()?.profile ?? null;
+        if (fallback) {
+          setProfile(fallback);
+          setIsPremium(getUserPremiumStatus(fallback.id, fallback.username).active);
+          setLoading(false);
         }
       }
     })();
